@@ -40,6 +40,10 @@ class XtcParser {
   uint16_t getPageCount() const { return m_header.pageCount; }
   uint16_t getWidth() const { return m_defaultWidth; }
   uint16_t getHeight() const { return m_defaultHeight; }
+  bool usesRightToLeftPageTurns() const {
+    return m_header.readDirection == READ_DIRECTION_RIGHT_TO_LEFT ||
+           m_header.readDirection == READ_DIRECTION_TOP_TO_BOTTOM;
+  }
   uint8_t getBitDepth() const { return m_bitDepth; }  // 1 = XTC/XTG, 2 = XTCH/XTH
 
   // Page information
@@ -79,6 +83,9 @@ class XtcParser {
   XtcError getLastError() const { return m_lastError; }
 
  private:
+  static constexpr uint8_t READ_DIRECTION_RIGHT_TO_LEFT = 1;
+  static constexpr uint8_t READ_DIRECTION_TOP_TO_BOTTOM = 2;
+
   HalFile m_file;
   std::string m_filepath;
   bool m_isOpen;

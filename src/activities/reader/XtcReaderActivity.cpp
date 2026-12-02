@@ -176,10 +176,81 @@ void XtcReaderActivity::renderPage() {
 
   renderer.clearScreen();
 
-  const uint16_t maxSrcY = pageHeight;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  const auto statusBarMode = SETTINGS.statusBarSpec().xtcMode;
+  int overlayX = 0, overlayY = 0, overlayWidth = 0, overlayHeight = 0;
+  if (bitDepth != 2 && statusBarMode != CrossPointSettings::XTC_STATUS_BAR_HIDE) {
+    const int statusBarHeight = UITheme::getInstance().getStatusBarHeight();
+    if (statusBarHeight > 0) {
+      int top, right, bottom, left;
+      renderer.getOrientedViewableTRBL(&top, &right, &bottom, &left);
+      overlayWidth = renderer.getScreenWidth();
+      overlayHeight = statusBarHeight + 4;
+      overlayY = statusBarMode == CrossPointSettings::XTC_STATUS_BAR_TOP
+                     ? top
+                     : std::max(0, renderer.getScreenHeight() - bottom - overlayHeight);
+      renderer.physicalRect(overlayX, overlayY, overlayWidth, overlayHeight);
+    }
+  }
+#endif
+
+  const auto drawPage = [&](const auto& shouldDraw, bool color) {
+    const GfxRenderer::PhysicalScope physical(renderer);
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+    int marginTop, marginRight, marginBottom, marginLeft;
+    renderer.getOrientedViewableTRBL(&marginTop, &marginRight, &marginBottom, &marginLeft);
+    int viewBottom = renderer.getScreenHeight() - marginBottom;
+    if (overlayHeight > 0) {
+      if (statusBarMode == CrossPointSettings::XTC_STATUS_BAR_TOP) {
+        marginTop = std::max(marginTop, overlayY + overlayHeight);
+      } else {
+        viewBottom = std::min(viewBottom, overlayY);
+      }
+    }
+    const int screenWidth = renderer.getScreenWidth() - marginLeft - marginRight;
+    const int screenHeight = viewBottom - marginTop;
+    if (pageWidth > 0 && pageHeight > 0 && pageWidth <= screenWidth && pageHeight <= screenHeight) {
+      const int width = std::min(screenWidth, screenHeight * pageWidth / pageHeight);
+      const int height = std::min(screenHeight, screenWidth * pageHeight / pageWidth);
+      if (width > pageWidth || height > pageHeight) {
+        const int left = marginLeft + (screenWidth - width) / 2;
+        const int top = marginTop + (screenHeight - height) / 2;
+        // Nearest-neighbor sampling with integer accumulators avoids an enlarged buffer.
+        int sourceY = 0;
+        int yRemainder = 0;
+        for (int y = 0; y < height; ++y) {
+          int sourceX = 0;
+          int xRemainder = 0;
+          for (int x = 0; x < width; ++x) {
+            if (shouldDraw(sourceX, sourceY)) {
+              renderer.drawPixel(left + x, top + y, color);
+            }
+            xRemainder += pageWidth;
+            if (xRemainder >= width) {
+              xRemainder -= width;
+              ++sourceX;
+            }
+          }
+          yRemainder += pageHeight;
+          if (yRemainder >= height) {
+            yRemainder -= height;
+            ++sourceY;
+          }
+        }
+        return;
+      }
+    }
+#endif
+    for (uint16_t y = 0; y < pageHeight; ++y) {
+      for (uint16_t x = 0; x < pageWidth; ++x) {
+        if (shouldDraw(x, y)) {
+          renderer.drawPixel(x, y, color);
+        }
+      }
+    }
+  };
 
   if (bitDepth == 2) {
-    // XTC pages are rendered for the panel: draw them in physical pixels.
     const GfxRenderer::PhysicalScope physical(renderer);
     const size_t planeSize = static_cast<size_t>(pageWidth) * ((static_cast<size_t>(pageHeight) + 7) / 8);
     const uint8_t* plane1 = pageBuffer;
@@ -196,13 +267,7 @@ void XtcReaderActivity::renderPage() {
       return (bit1 << 1) | bit2;
     };
 
-    for (uint16_t y = 0; y < pageHeight; y++) {
-      for (uint16_t x = 0; x < pageWidth; x++) {
-        if (getPixelValue(x, y) >= 1) {
-          renderer.drawPixel(x, y, true);
-        }
-      }
-    }
+    drawPage([&](uint16_t x, uint16_t y) { return getPixelValue(x, y) >= 1; }, true);
 
     if (pagesUntilFullRefresh <= 1) {
       // Periodic ghost cleanup: scrub via the normal path, then run the
@@ -223,36 +288,22 @@ void XtcReaderActivity::renderPage() {
     }
 
     renderer.clearScreen(0x00);
-    for (uint16_t y = 0; y < pageHeight; y++) {
-      for (uint16_t x = 0; x < pageWidth; x++) {
-        if (getPixelValue(x, y) == 1) {
-          renderer.drawPixel(x, y, false);
-        }
-      }
-    }
+    drawPage([&](uint16_t x, uint16_t y) { return getPixelValue(x, y) == 1; }, false);
     renderer.copyGrayscaleLsbBuffers();
 
     renderer.clearScreen(0x00);
-    for (uint16_t y = 0; y < pageHeight; y++) {
-      for (uint16_t x = 0; x < pageWidth; x++) {
-        const uint8_t pv = getPixelValue(x, y);
-        if (pv == 1 || pv == 2) {
-          renderer.drawPixel(x, y, false);
-        }
-      }
-    }
+    drawPage(
+        [&](uint16_t x, uint16_t y) {
+          const uint8_t value = getPixelValue(x, y);
+          return value == 1 || value == 2;
+        },
+        false);
     renderer.copyGrayscaleMsbBuffers();
 
     renderer.displayGrayBuffer();
 
     renderer.clearScreen();
-    for (uint16_t y = 0; y < pageHeight; y++) {
-      for (uint16_t x = 0; x < pageWidth; x++) {
-        if (getPixelValue(x, y) >= 1) {
-          renderer.drawPixel(x, y, true);
-        }
-      }
-    }
+    drawPage([&](uint16_t x, uint16_t y) { return getPixelValue(x, y) >= 1; }, true);
 
     renderer.cleanupGrayscaleWithFrameBuffer();
 
@@ -262,22 +313,14 @@ void XtcReaderActivity::renderPage() {
     markPageRendered();
     return;
   } else {
-    const GfxRenderer::PhysicalScope physical(renderer);
     const size_t srcRowBytes = (pageWidth + 7) / 8;
-
-    for (uint16_t srcY = 0; srcY < maxSrcY; srcY++) {
-      const size_t srcRowStart = srcY * srcRowBytes;
-
-      for (uint16_t srcX = 0; srcX < pageWidth; srcX++) {
-        const size_t srcByte = srcRowStart + srcX / 8;
-        const size_t srcBit = 7 - (srcX % 8);
-        const bool isBlack = !((pageBuffer[srcByte] >> srcBit) & 1);
-
-        if (isBlack) {
-          renderer.drawPixel(srcX, srcY, true);
-        }
-      }
-    }
+    drawPage(
+        [&](uint16_t x, uint16_t y) {
+          const size_t srcByte = static_cast<size_t>(y) * srcRowBytes + x / 8;
+          const size_t srcBit = 7 - (x % 8);
+          return !((pageBuffer[srcByte] >> srcBit) & 1);
+        },
+        true);
   }
 
   free(pageBuffer);

@@ -56,6 +56,7 @@ class Xtc {
   // Metadata
   std::string getTitle() const;
   std::string getAuthor() const;
+  bool usesRightToLeftPageTurns() const { return loaded && parser && parser->usesRightToLeftPageTurns(); }
   bool hasChapters() const;
   const std::vector<xtc::ChapterInfo>& getChapters();
 

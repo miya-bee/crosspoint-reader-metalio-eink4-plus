@@ -50,7 +50,7 @@ class XtcParser {
   bool getPageInfo(uint32_t pageIndex, PageInfo& info);
 
   /**
-   * Load page bitmap (raw 1-bit data, skipping XTG header)
+   * Load a 1-bit or 2-bit page bitmap, decoding LZ4 when needed.
    *
    * @param pageIndex Page index (0-based)
    * @param buffer Output buffer (caller allocated)
@@ -61,7 +61,7 @@ class XtcParser {
 
   /**
    * Streaming page load
-   * Memory-efficient method that reads page data in chunks.
+   * Memory-efficient method that reads uncompressed page data in chunks.
    *
    * @param pageIndex Page index
    * @param callback Callback function to receive data chunks

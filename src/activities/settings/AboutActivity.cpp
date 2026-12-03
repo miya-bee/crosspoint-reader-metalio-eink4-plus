@@ -44,29 +44,26 @@ enum MenuItem {
 };
 static_assert(ITEM_ENUM_COUNT == AboutActivity::ITEM_COUNT, "About rows and ITEM_COUNT differ");
 
-// Deliberately hardcoded English, exempt from the tr() rule: support reads
-// these screenshots across every device language, so the labels must be
-// identical on every unit.
-const char* const menuNames[AboutActivity::ITEM_COUNT] = {
-    "Device",
-    "Firmware",
-    "Chip",
-    "Flash",
-    "SD Size",
-    "SD Used",
-    "SD Free",
-    "Display Controller",
+constexpr StrId menuNames[AboutActivity::ITEM_COUNT] = {
+    StrId::STR_ABOUT_DEVICE,
+    StrId::STR_ABOUT_FIRMWARE,
+    StrId::STR_ABOUT_CHIP,
+    StrId::STR_ABOUT_FLASH,
+    StrId::STR_ABOUT_SD_SIZE,
+    StrId::STR_ABOUT_SD_USED,
+    StrId::STR_ABOUT_SD_FREE,
+    StrId::STR_ABOUT_DISPLAY,
 #if FREEINK_DEVICE_PICCO
-    "Display Panel",
+    StrId::STR_ABOUT_PANEL,
 #endif
-    "Resolution",
-    "Touch",
-    "Frontlight",
-    "RTC",
-    "Tilt Sensor (IMU)",
-    "MAC Address",
+    StrId::STR_ABOUT_RESOLUTION,
+    StrId::STR_ABOUT_TOUCH,
+    StrId::STR_ABOUT_FRONTLIGHT,
+    StrId::STR_ABOUT_RTC,
+    StrId::STR_ABOUT_IMU,
+    StrId::STR_ABOUT_MAC,
 #if FREEINK_DEVICE_EEGO_A4
-    "UID",
+    StrId::STR_ABOUT_UID,
 #endif
 };
 
@@ -135,12 +132,12 @@ const char* touchControllerName(const BoardConfig::TouchController c) {
 AboutActivity::AboutActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
     : UiListActivity("About", renderer, mappedInput) {}
 
-const char* AboutActivity::headerTitle() const { return "About"; }
+const char* AboutActivity::headerTitle() const { return tr(STR_ABOUT); }
 
 void AboutActivity::onEnter() {
   UiListActivity::onEnter();
   for (int i = 0; i < ITEM_COUNT; i++) {
-    rowItems_[i].label = menuNames[i];
+    rowItems_[i].label = I18N.get(menuNames[i]);
     rowItems_[i].actionValue = static_cast<int16_t>(i);
   }
 
@@ -156,7 +153,7 @@ void AboutActivity::onEnter() {
     snprintf(buf, sizeof(buf), "%lu", static_cast<unsigned long>(uid));
     rowValues_[ITEM_UID] = buf;
   } else {
-    rowValues_[ITEM_UID] = "Error.";
+    rowValues_[ITEM_UID] = tr(STR_ABOUT_ERROR);
   }
 #endif
   rowValues_[ITEM_FIRMWARE] = CROSSPOINT_VERSION;
@@ -171,16 +168,16 @@ void AboutActivity::onEnter() {
       liveController ? liveController : displayControllerName(BoardConfig::ACTIVE.displayController);
 #if FREEINK_DEVICE_PICCO
   const char* panel = display.panelName();
-  rowValues_[ITEM_PANEL] = panel ? panel : "Unknown";
+  rowValues_[ITEM_PANEL] = panel ? panel : tr(STR_ABOUT_UNKNOWN);
 #endif
   snprintf(buf, sizeof(buf), "%ux%u", static_cast<unsigned>(BoardConfig::ACTIVE.displayWidth),
            static_cast<unsigned>(BoardConfig::ACTIVE.displayHeight));
   rowValues_[ITEM_RESOLUTION] = buf;
   const char* touch = touchControllerName(BoardConfig::ACTIVE.touch.controller);
-  rowValues_[ITEM_TOUCH] = touch ? touch : "No";
-  rowValues_[ITEM_FRONTLIGHT] = Frontlight.present() ? "Yes" : "No";
-  rowValues_[ITEM_RTC] = halClock.isAvailable() ? "Yes" : "No";
-  rowValues_[ITEM_IMU] = halTiltSensor.isAvailable() ? "Yes" : "No";
+  rowValues_[ITEM_TOUCH] = touch ? touch : tr(STR_NO);
+  rowValues_[ITEM_FRONTLIGHT] = Frontlight.present() ? tr(STR_YES) : tr(STR_NO);
+  rowValues_[ITEM_RTC] = halClock.isAvailable() ? tr(STR_YES) : tr(STR_NO);
+  rowValues_[ITEM_IMU] = halTiltSensor.isAvailable() ? tr(STR_YES) : tr(STR_NO);
   uint8_t mac[6] = {0};
   esp_read_mac(mac, ESP_MAC_WIFI_STA);
   snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -200,7 +197,7 @@ void AboutActivity::onEnter() {
     rowValues_[ITEM_SD_USED] = formatBytes(sdUsed);
     rowValues_[ITEM_SD_FREE] = formatBytes(sdUsed <= sdTotal ? sdTotal - sdUsed : 0);
   } else {
-    rowValues_[ITEM_SD_USED] = rowValues_[ITEM_SD_FREE] = "Error.";
+    rowValues_[ITEM_SD_USED] = rowValues_[ITEM_SD_FREE] = tr(STR_ABOUT_ERROR);
   }
 }
 

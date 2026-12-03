@@ -5,6 +5,9 @@
 #include <Logging.h>
 #include <ObfuscationUtils.h>
 #include <VectorFontSupport.h>
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include <Preferences.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -33,6 +36,28 @@ void copyToField(char* dest, const char* src, const size_t maxLen) {
 }
 
 }  // namespace
+
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+void CrossPointSettings::saveLanguageForBootWithoutSd() const {
+  if (language == loadLanguageForBootWithoutSd()) {
+    return;
+  }
+  Preferences prefs;
+  if (!prefs.begin("cp-ui", false) ||
+      !prefs.putString("language", language < getLanguageCount() ? LANGUAGE_CODES[language] : "EN")) {
+    LOG_ERR("CPS", "Failed to save boot UI language");
+  }
+}
+
+uint8_t CrossPointSettings::loadLanguageForBootWithoutSd() {
+  Preferences prefs;
+  char code[8]{};
+  if (prefs.begin("cp-ui", true)) {
+    prefs.getString("language", code, sizeof(code));
+  }
+  return static_cast<uint8_t>(I18n::languageFromCode(code));
+}
+#endif
 
 void CrossPointSettings::validateFrontButtonMapping(CrossPointSettings& settings) {
   const uint8_t mapping[] = {settings.frontButtonBack, settings.frontButtonConfirm, settings.frontButtonLeft,
@@ -118,12 +143,6 @@ void CrossPointSettings::toJson(JsonDocument& doc) const {
   // Language -- managed by LanguageSelectActivity, not in SettingsList.
   // Stored as ISO code string ("EN", "DE", ...) for stability across enum reorders.
   doc["language"] = (language < getLanguageCount()) ? LANGUAGE_CODES[language] : "EN";
-
-  // A uint16_t mask, so it does not fit the uint8_t generic loop. Omitted while
-  // unconfigured, so the default keeps following the UI language.
-  if (keyboardLayouts != 0) {
-    doc["keyboardLayouts"] = keyboardLayouts;
-  }
 
   bleturner::writeJson(ble, doc);
 }
@@ -309,11 +328,6 @@ bool CrossPointSettings::fromJson(JsonVariantConst doc) {
   // Language -- stored as code string for stability across enum reorders.
   if (doc["language"].is<const char*>()) {
     language = static_cast<uint8_t>(I18n::languageFromCode(doc["language"].as<const char*>()));
-  }
-
-  // Absent means unconfigured, which is the default.
-  if (doc["keyboardLayouts"].is<uint16_t>()) {
-    keyboardLayouts = doc["keyboardLayouts"].as<uint16_t>();
   }
 
   if (!bleturner::readJson(ble, doc)) {

@@ -45,6 +45,97 @@ PageTableEntry* firstEntry(std::vector<uint8_t>& bytes) {
   return reinterpret_cast<PageTableEntry*>(bytes.data() + sizeof(XtcHeader));
 }
 
+std::vector<uint8_t> buildCompressedBook(uint32_t containerMagic, uint32_t pageMagic,
+                                         const std::vector<uint8_t>& block) {
+  auto bytes = buildBook(containerMagic, pageMagic);
+  auto& entry = *firstEntry(bytes);
+  const size_t pageOffset = entry.dataOffset;
+  XtgPageHeader page;
+  std::memcpy(&page, bytes.data() + pageOffset, sizeof(page));
+  page.compression = PageCompression::Lz4;
+  page.dataSize = static_cast<uint32_t>(block.size());
+  entry.dataSize = sizeof(page) + page.dataSize;
+  std::memcpy(bytes.data() + pageOffset, &page, sizeof(page));
+  bytes.resize(pageOffset + sizeof(page));
+  bytes.insert(bytes.end(), block.begin(), block.end());
+  return bytes;
+}
+
+TEST(XtcParser, LoadsLz4MonoAndGrayscalePages) {
+  const std::vector<uint8_t> mono{0x80, 1, 2, 3, 4, 5, 6, 7, 8};
+  const std::vector<uint8_t> gray{0x16, 0x55, 1, 0, 0x50, 1, 2, 3, 4, 5};
+  for (const bool grayscale : {false, true}) {
+    Storage.setFile(kPath, grayscale ? buildCompressedBook(XTCH_MAGIC, XTH_MAGIC, gray)
+                                     : buildCompressedBook(XTC_MAGIC, XTG_MAGIC, mono));
+    XtcParser parser;
+    ASSERT_EQ(parser.open(kPath), XtcError::OK);
+    uint8_t output[16]{};
+    const size_t expected = grayscale ? 16 : 8;
+    ASSERT_EQ(parser.loadPage(0, output, expected - 1), 0u);
+    EXPECT_EQ(parser.getLastError(), XtcError::MEMORY_ERROR);
+    ASSERT_EQ(parser.loadPage(0, output, expected), expected);
+    if (grayscale) {
+      for (size_t i = 0; i < 11; ++i) EXPECT_EQ(output[i], 0x55);
+      EXPECT_EQ(std::memcmp(output + 11, gray.data() + 5, 5), 0);
+    } else {
+      EXPECT_EQ(std::memcmp(output, mono.data() + 1, expected), 0);
+    }
+  }
+}
+
+TEST(XtcParser, RejectsMalformedLz4Pages) {
+  const std::vector<std::vector<uint8_t>> malformed{
+      {0xF0},                      // Missing extended literal length.
+      {0x10, 0x55, 0, 0},         // Zero match offset.
+      {0x10, 0x55, 2, 0},         // Match offset exceeds decoded prefix.
+      {0x14, 0x55, 1, 0, 0x00},   // Match exceeds the bitmap buffer.
+      {0x20, 0x55, 0x55},         // Output is too short.
+  };
+  for (const auto& block : malformed) {
+    Storage.setFile(kPath, buildCompressedBook(XTC_MAGIC, XTG_MAGIC, block));
+    XtcParser parser;
+    ASSERT_EQ(parser.open(kPath), XtcError::OK);
+    uint8_t output[8]{};
+    EXPECT_EQ(parser.loadPage(0, output, sizeof(output)), 0u);
+    EXPECT_EQ(parser.getLastError(), XtcError::DECOMPRESSION_ERROR);
+  }
+}
+
+TEST(XtcParser, RejectsLz4PayloadBeyondPageTableEntry) {
+  auto bytes = buildCompressedBook(XTC_MAGIC, XTG_MAGIC, {0x80, 1, 2, 3, 4, 5, 6, 7, 8});
+  --firstEntry(bytes)->dataSize;
+  Storage.setFile(kPath, std::move(bytes));
+
+  XtcParser parser;
+  ASSERT_EQ(parser.open(kPath), XtcError::OK);
+  uint8_t output[8]{};
+  EXPECT_EQ(parser.loadPage(0, output, sizeof(output)), 0u);
+  EXPECT_EQ(parser.getLastError(), XtcError::CORRUPTED_HEADER);
+}
+
+TEST(XtcParser, RejectsLz4PageWithDifferentWidthThanFirstPage) {
+  auto bytes = buildCompressedBook(XTC_MAGIC, XTG_MAGIC, {0x80, 1, 2, 3, 4, 5, 6, 7, 8});
+  auto entry = *firstEntry(bytes);
+  bytes.insert(bytes.begin() + entry.dataOffset, sizeof(PageTableEntry), 0);
+  entry.dataOffset += sizeof(PageTableEntry);
+  XtcHeader header;
+  std::memcpy(&header, bytes.data(), sizeof(header));
+  header.pageCount = 2;
+  header.dataOffset = entry.dataOffset;
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  std::memcpy(bytes.data() + header.pageTableOffset + sizeof(PageTableEntry), &entry, sizeof(entry));
+  // Different widths produce the same decoded size with byte padding.
+  entry.width = kSide - 1;
+  std::memcpy(bytes.data() + header.pageTableOffset, &entry, sizeof(entry));
+  Storage.setFile(kPath, std::move(bytes));
+
+  XtcParser parser;
+  ASSERT_EQ(parser.open(kPath), XtcError::OK);
+  uint8_t output[8]{};
+  EXPECT_EQ(parser.loadPage(1, output, sizeof(output)), 0u);
+  EXPECT_EQ(parser.getLastError(), XtcError::CORRUPTED_HEADER);
+}
+
 struct DepthCase {
   const char* name;
   uint32_t containerMagic;

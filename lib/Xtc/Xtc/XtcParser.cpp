@@ -11,9 +11,111 @@
 #include <HalStorage.h>
 #include <Logging.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace xtc {
+namespace {
+
+// Keep compressed input bounded by the page payload and read ahead for SD I/O.
+class Lz4PageInput {
+ public:
+  Lz4PageInput(HalFile& file, size_t size) : file(file), unread(size) {}
+
+  size_t remaining() const { return unread + available; }
+
+  bool readByte(uint8_t& byte) { return read(&byte, 1); }
+
+  bool read(uint8_t* output, size_t count) {
+    if (count > remaining()) {
+      return false;
+    }
+    while (count != 0) {
+      if (available == 0) {
+        if (count >= sizeof(buffer)) {
+          const bool complete = static_cast<size_t>(file.read(output, count)) == count;
+          unread -= count;
+          return complete;
+        }
+        available = std::min(unread, sizeof(buffer));
+        if (static_cast<size_t>(file.read(buffer, available)) != available) {
+          return false;
+        }
+        unread -= available;
+        position = 0;
+      }
+      const size_t copied = std::min(count, available);
+      memcpy(output, buffer + position, copied);
+      output += copied;
+      position += copied;
+      available -= copied;
+      count -= copied;
+    }
+    return true;
+  }
+
+  bool readLength(size_t& length, size_t limit) {
+    if (length > limit) {
+      return false;
+    }
+    if (length != 15) {
+      return true;
+    }
+    uint8_t extension;
+    do {
+      if (!readByte(extension) || extension > limit - length) {
+        return false;
+      }
+      length += extension;
+    } while (extension == 255);
+    return true;
+  }
+
+ private:
+  HalFile& file;
+  size_t unread;
+  size_t position = 0;
+  size_t available = 0;
+  uint8_t buffer[128];
+};
+
+bool decodeLz4Page(HalFile& file, size_t storedSize, uint8_t* output, size_t bitmapSize) {
+  Lz4PageInput input(file, storedSize);
+  size_t written = 0;
+  while (input.remaining() != 0) {
+    uint8_t token;
+    if (!input.readByte(token)) {
+      return false;
+    }
+    size_t literals = token >> 4;
+    if (!input.readLength(literals, bitmapSize - written) || !input.read(output + written, literals)) {
+      return false;
+    }
+    written += literals;
+    if (input.remaining() == 0) {
+      return written == bitmapSize;
+    }
+
+    uint8_t offsetBytes[2];
+    if (!input.read(offsetBytes, sizeof(offsetBytes))) {
+      return false;
+    }
+    const size_t offset = offsetBytes[0] | (static_cast<size_t>(offsetBytes[1]) << 8);
+    constexpr size_t minMatch = 4;
+    size_t match = token & 0x0F;
+    if (offset == 0 || offset > written || bitmapSize - written < minMatch ||
+        !input.readLength(match, bitmapSize - written - minMatch)) {
+      return false;
+    }
+    // LZ4 matches can repeat bytes produced by the same match.
+    for (size_t end = written + match + minMatch; written < end; ++written) {
+      output[written] = output[written - offset];
+    }
+  }
+  return false;
+}
+
+}  // namespace
 
 XtcParser::XtcParser()
     : m_isOpen(false),
@@ -458,7 +560,13 @@ size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSiz
     bitmapSize = ((pageHeader.width + 7) / 8) * pageHeader.height;
   }
 
-  if (pageHeader.dataSize != bitmapSize) {
+  const bool compressed = pageHeader.compression == PageCompression::Lz4;
+  if (pageHeader.compression != PageCompression::None && !compressed) {
+    m_lastError = XtcError::DECOMPRESSION_ERROR;
+    return 0;
+  }
+
+  if (!compressed && pageHeader.dataSize != bitmapSize) {
     LOG_DBG("XTC", "Page %u payload size mismatch: declared %lu, expected %lu", pageIndex,
             static_cast<unsigned long>(pageHeader.dataSize), static_cast<unsigned long>(bitmapSize));
     m_lastError = XtcError::CORRUPTED_HEADER;
@@ -470,6 +578,25 @@ size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSiz
     LOG_DBG("XTC", "Buffer too small: need %u, have %u", bitmapSize, bufferSize);
     m_lastError = XtcError::MEMORY_ERROR;
     return 0;
+  }
+
+  if (compressed) {
+    const uint64_t fileSize = m_file.fileSize64();
+    // The reader draws every page using the first page's dimensions.
+    if (pageHeader.width != page.width || pageHeader.height != page.height || page.width != m_defaultWidth ||
+        page.height != m_defaultHeight || bitmapSize == 0 || pageHeader.dataSize == 0 ||
+        page.size < sizeof(XtgPageHeader) ||
+        pageHeader.dataSize != page.size - sizeof(XtgPageHeader) || page.offset > fileSize ||
+        page.size > fileSize - page.offset) {
+      m_lastError = XtcError::CORRUPTED_HEADER;
+      return 0;
+    }
+    if (!decodeLz4Page(m_file, pageHeader.dataSize, buffer, bitmapSize)) {
+      m_lastError = XtcError::DECOMPRESSION_ERROR;
+      return 0;
+    }
+    m_lastError = XtcError::OK;
+    return bitmapSize;
   }
 
   // Read bitmap data
@@ -515,6 +642,9 @@ XtcError XtcParser::loadPageStreaming(uint32_t pageIndex,
   const uint32_t expectedMagic = (m_bitDepth == 2) ? XTH_MAGIC : XTG_MAGIC;
   if (headerRead != sizeof(XtgPageHeader) || pageHeader.magic != expectedMagic) {
     return XtcError::READ_ERROR;
+  }
+  if (pageHeader.compression != PageCompression::None) {
+    return XtcError::DECOMPRESSION_ERROR;
   }
 
   // Calculate bitmap size based on bit depth

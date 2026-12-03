@@ -119,14 +119,25 @@ EpdFontFamily notosans18FontFamily(18, &notosans18RegularFont, &notosans18BoldFo
 #include <builtinFonts/ubuntu_10_bold_2bit.h>
 #include <builtinFonts/ubuntu_10_regular_2bit.h>
 #include <builtinFonts/ubuntu_12_bold_2bit.h>
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include <ubuntu_12_regular_2bit_ja.generated.h>
+#include <ubuntu_15_bold_2bit_ja.generated.h>
+#include <ubuntu_15_regular_2bit_ja.generated.h>
+#include <ubuntu_18_bold_2bit_ja.generated.h>
+#include <ubuntu_18_regular_2bit_ja.generated.h>
+#else
 #include <builtinFonts/ubuntu_12_regular_2bit.h>
 #include <builtinFonts/ubuntu_15_bold_2bit.h>
 #include <builtinFonts/ubuntu_15_regular_2bit.h>
 #include <builtinFonts/ubuntu_18_bold_2bit.h>
 #include <builtinFonts/ubuntu_18_regular_2bit.h>
+#endif
 #include <builtinFonts/ubuntu_8_regular_2bit.h>
 constexpr bool kScaledUi = BoardConfig::DEFAULT_DEVICE.uiScale != 1.0f;
 constexpr bool kNativeUiFaces = BoardConfig::DEFAULT_DEVICE.uiScale == 1.5f;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+static_assert(kNativeUiFaces, "Metalio Japanese UI glyphs require native 1.5x font faces");
+#endif
 
 EpdFont smallFont(kNativeUiFaces ? &ubuntu_12_regular_2bit : kScaledUi ? &ubuntu_8_regular_2bit : &ubuntu_8_regular);
 EpdFontFamily smallFontFamily(kNativeUiFaces ? 12 : 8, &smallFont);
@@ -815,8 +826,11 @@ void setup() {
   // We need 6 open files concurrently when parsing a new chapter
   if (!Storage.begin()) {
     LOG_ERR("MAIN", "SD card initialization failed");
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+    I18N.setLanguage(static_cast<Language>(CrossPointSettings::loadLanguageForBootWithoutSd()));
+#endif
     setupDisplayAndFonts(isSilentReboot);
-    activityManager.goToFullScreenMessage("SD card error", EpdFontFamily::BOLD);
+    activityManager.goToFullScreenMessage(tr(STR_SD_CARD_INIT_ERROR), EpdFontFamily::BOLD);
     return;
   }
 
@@ -838,7 +852,13 @@ void setup() {
   if (gpio.hasTouch()) {
     SETTINGS.readerMenuStyle = CrossPointSettings::READER_MENU_TOOLBAR;
   }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (SETTINGS.loadFromFile()) {
+    SETTINGS.saveLanguageForBootWithoutSd();
+  }
+#else
   SETTINGS.loadFromFile();
+#endif
   // Push the saved timezone's POSIX rule into the clock (migrating the legacy
   // UTC-offset setting on first boot after the update).
   timezones::applyToClock();

@@ -64,6 +64,8 @@ struct PageTableEntry {
 };
 #pragma pack(pop)
 
+enum class PageCompression : uint8_t { None = 0, Lz4 = 1 };
+
 // XTG/XTH page data header (22 bytes)
 // Used for both 1-bit (XTG) and 2-bit (XTH) formats
 #pragma pack(push, 1)
@@ -72,17 +74,17 @@ struct XtgPageHeader {
   uint16_t width;       // 0x04: Image width (pixels)
   uint16_t height;      // 0x06: Image height (pixels)
   uint8_t colorMode;    // 0x08: Color mode (0=monochrome)
-  uint8_t compression;  // 0x09: Compression (0=uncompressed)
-  uint32_t dataSize;    // 0x0A: Image data size (bytes)
+  PageCompression compression;  // 0x09: Page payload encoding
+  uint32_t dataSize;             // 0x0A: Stored payload size (bytes)
   uint64_t md5;         // 0x0E: MD5 checksum (first 8 bytes, optional)
-  // Followed by bitmap data at offset 0x16 (22)
+  // Stored payload at offset 0x16 (22): raw bitmap or LZ4 block.
   //
   // XTG (1-bit): Row-major, 8 pixels/byte, MSB first
-  //   dataSize = ((width + 7) / 8) * height
+  //   Decoded size = ((width + 7) / 8) * height
   //
   // XTH (2-bit): Two bit planes, column-major (right-to-left), 8 vertical pixels/byte
   //   Each column is independently padded to a whole byte.
-  //   dataSize = width * ((height + 7) / 8) * 2
+  //   Decoded size = width * ((height + 7) / 8) * 2
   //   First plane: Bit1 for all pixels
   //   Second plane: Bit2 for all pixels
   //   pixelValue = (bit1 << 1) | bit2

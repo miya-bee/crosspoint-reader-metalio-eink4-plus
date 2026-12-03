@@ -11,7 +11,7 @@
  *  1) onEnter -> push FileBrowserActivity in PickFirmware mode (only .bin files visible).
  *  2) On result: validate the .bin (header magic, size fits OTA partition).
  *  3) Push ConfirmationActivity ("Update firmware?").
- *  4) On confirm: stream the file into the OTA partition via the Arduino Update API,
+ *  4) On confirm: revalidate the file, then stream it into the OTA partition,
  *     drawing a progress bar; on success ESP.restart().
  *
  * Used both from Settings -> System -> "SD Card Firmware Update", and as the only
@@ -43,8 +43,7 @@ class SdFirmwareUpdateActivity : public Activity {
 
   std::string firmwarePath;
   size_t firmwareSize = 0;
-  size_t writtenBytes = 0;
-  unsigned int lastRenderedPercent = 101;
+  unsigned int progressPercent = 0;
   std::string errorMessage;
 
   void launchPicker();

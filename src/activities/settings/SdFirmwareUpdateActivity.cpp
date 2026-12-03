@@ -142,9 +142,8 @@ void SdFirmwareUpdateActivity::onConfirmationResult(const ActivityResult& result
 
   {
     RenderLock lock(*this);
-    state = State::UPDATING;
-    writtenBytes = 0;
-    lastRenderedPercent = 101;
+    state = State::VALIDATING;
+    progressPercent = 0;
   }
   requestUpdateAndWait();
   performUpdate();
@@ -154,12 +153,21 @@ void SdFirmwareUpdateActivity::performUpdate() {
   LOG_INF("FW", "SD update: %s (%u bytes)", firmwarePath.c_str(), static_cast<unsigned>(firmwareSize));
 
   auto progressCb = +[](size_t written, size_t total, void* ctx) {
+    if (total == 0 || written >= total) return;
+
     auto* self = static_cast<SdFirmwareUpdateActivity*>(ctx);
-    self->writtenBytes = written;
-    self->firmwareSize = total;
-    // immediate=true: wake the render task directly. We're in a tight sync
-    // loop so the main loop won't drain the requestedUpdate flag for us.
-    self->requestUpdate(true);
+    constexpr unsigned int step = 10;
+    const auto percent = static_cast<unsigned int>(static_cast<uint64_t>(written) * 100 / total);
+    const unsigned int milestone = percent / step * step;
+    if (written != 0 && milestone <= self->progressPercent) return;
+
+    {
+      RenderLock lock(*self);
+      self->state = State::UPDATING;
+      self->progressPercent = milestone;
+    }
+    // The flash loop waits at milestones so the display cannot skip them.
+    self->requestUpdateAndWait();
   };
 
   // Re-validate at flash time (TOCTOU): SD is removable, so don't trust the
@@ -224,20 +232,13 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
   if (state == State::VALIDATING) {
     renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_VALIDATING_FIRMWARE));
   } else if (state == State::UPDATING) {
-    // Throttle redraws to once per percent.
-    const unsigned int pct = firmwareSize > 0 ? static_cast<unsigned int>((writtenBytes * 100) / firmwareSize) : 0;
-    if (pct == lastRenderedPercent) {
-      return;
-    }
-    lastRenderedPercent = pct;
-
     renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_UPDATING), true, EpdFontFamily::BOLD);
 
     int y = top + lineHeight + metrics.verticalSpacing;
     GUI.drawProgressBar(
         renderer,
         Rect{metrics.contentSidePadding, y, pageWidth - metrics.contentSidePadding * 2, metrics.progressBarHeight},
-        static_cast<int>(pct), 100);
+        progressPercent, 100);
     y += metrics.progressBarHeight + metrics.verticalSpacing;
     // Percent label is drawn by BaseTheme::drawProgressBar; this slot is left intentionally empty
     // so the do-not-power-off line below stays at the same Y as before.

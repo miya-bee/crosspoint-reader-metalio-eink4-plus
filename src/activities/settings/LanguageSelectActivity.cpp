@@ -57,6 +57,9 @@ void LanguageSelectActivity::activateIndex(const int index) {
 
   SETTINGS.language = langIndex;
   SETTINGS.saveToFile();
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  SETTINGS.saveLanguageForBootWithoutSd();
+#endif
 
   // Return to previous page
   finish();

@@ -40,9 +40,14 @@ void HalPowerManager::begin() {
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
   // EPDiy's two line producers keep the S31 LCD stream fed only at 320 MHz.
   // Rendering holds a Lock, so every draw runs at normalFreq.
-  setCpuFrequencyMhz(320);
+  const unsigned bootFreq = getCpuFrequencyMhz();
+  const bool clockConfigured = setCpuFrequencyMhz(320);
 #endif
   normalFreq = getCpuFrequencyMhz();
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  LOG_INF("CPU_CLOCK", "build=div23 phase=boot before_mhz=%u requested_mhz=320 applied=%u normal_mhz=%d",
+          bootFreq, static_cast<unsigned>(clockConfigured), normalFreq);
+#endif
   modeMutex = xSemaphoreCreateMutex();
   assert(modeMutex != nullptr);
 }

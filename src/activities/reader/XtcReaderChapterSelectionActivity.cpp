@@ -3,9 +3,6 @@
 #include <GfxRenderer.h>
 #include <I18n.h>
 
-#include <algorithm>
-#include <vector>
-
 #include "MappedInputManager.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -18,54 +15,29 @@ XtcReaderChapterSelectionActivity::XtcReaderChapterSelectionActivity(GfxRenderer
                                                                      const uint32_t currentPage)
     : UiListActivity("XtcReaderChapterSelection", renderer, mappedInput), xtc(xtc), currentPage(currentPage) {}
 
-int XtcReaderChapterSelectionActivity::findChapterIndexForPage(const uint32_t page) const {
-  if (!xtc) {
-    return 0;
-  }
-
-  const auto& chapters = xtc->getChapters();
-  const auto chapter = std::find_if(chapters.begin(), chapters.end(), [page](const auto& candidate) {
-    return page >= candidate.startPage && page <= candidate.endPage;
-  });
-  return chapter != chapters.end() ? static_cast<int>(chapter - chapters.begin()) : 0;
-}
-
 void XtcReaderChapterSelectionActivity::onEnter() {
   UiListActivity::onEnter();
-
-  if (!xtc) {
-    return;
-  }
-
-  buildRowItems();
-
-  // Open on the current chapter, which may sit past the first page; the first
-  // screen build pulls the viewport to it (ListNav follow-on-build).
-  nav.selected = findChapterIndexForPage(currentPage);
+  if (!xtc) return;
+  chapterCount = xtc->getChapterCount();
+  xtc::ChapterInfo chapter{};
+  const int selected = xtc->findChapterForPage(currentPage, chapter);
+  nav.selected = selected >= 0 ? selected : 0;
 }
 
-// Derives rowItems from the xtc's chapters. Called once from onEnter() since
-// chapters are static for this screen's lifetime.
-void XtcReaderChapterSelectionActivity::buildRowItems() {
-  const auto& chapters = xtc->getChapters();
-  rowItems.clear();
-  rowItems.reserve(chapters.size());
-  for (const auto& chapter : chapters) {
-    fui::ListItem item;
-    item.label = chapter.name.empty() ? tr(STR_UNNAMED) : chapter.name.c_str();
-    item.actionValue = static_cast<int16_t>(rowItems.size());
-    rowItems.push_back(item);
-  }
+void XtcReaderChapterSelectionActivity::provideRow(void* context, uint16_t index, fui::ListItem& item) {
+  auto& activity = *static_cast<XtcReaderChapterSelectionActivity*>(context);
+  auto& chapter = activity.rowChapter;
+  const bool available = activity.xtc->getChapter(index, chapter);
+  item.label = available && !chapter.name.empty() ? chapter.name.c_str() : tr(STR_UNNAMED);
+  item.actionValue = static_cast<int16_t>(index);
 }
 
 void XtcReaderChapterSelectionActivity::activateIndex(const int index) {
-  // The activated row leaves this screen (finish); a lingering flash would
-  // gray an unrelated element on the next render.
   app.clearTapFlash();
-  const auto& chapters = xtc->getChapters();
-  if (!chapters.empty() && index >= 0 && index < static_cast<int>(chapters.size())) {
+  xtc::ChapterInfo chapter{};
+  if (xtc && index >= 0 && index < chapterCount && xtc->getChapter(static_cast<uint16_t>(index), chapter)) {
     nav.selected = index;
-    setResult(PageResult{chapters[index].startPage});
+    setResult(PageResult{chapter.startPage});
     finish();
   }
 }
@@ -104,16 +76,15 @@ void XtcReaderChapterSelectionActivity::buildScreen(UiScreen& screen) {
   if (!xtc) {
     return;
   }
-  if (rowItems.empty()) {
+  if (chapterCount == 0) {
     screen.centeredText(tr(STR_NO_CHAPTERS), screen.theme().bodyText);
     return;
   }
 
-  // rowItems is built once in onEnter() (see buildRowItems()) and reused
-  // here on every repaint.
   fui::ListProps props;
-  props.items = rowItems.data();
-  props.count = static_cast<uint16_t>(rowItems.size());
+  props.rowProvider = provideRow;
+  props.rowProviderCtx = this;
+  props.count = static_cast<uint16_t>(chapterCount);
   props.action = ACTION_ROW;
   props.inputMask = fui::InputTouch;  // physical buttons stay in loop()
   syncListViewport(screen, props);

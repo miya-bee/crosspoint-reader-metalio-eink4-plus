@@ -2,6 +2,7 @@
 
 #include <Xtc.h>
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -9,7 +10,12 @@
 
 class XtcReaderActivity final : public ReaderActivity {
   std::shared_ptr<Xtc> xtc;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  std::unique_ptr<uint8_t, decltype(&std::free)> bookPageBuffer{nullptr, &std::free};
+#endif
   uint32_t currentPage = 0;
+  mutable xtc::ChapterInfo currentChapter{};
+  mutable bool currentChapterValid = false;
 
   enum class StatusBarOverlayPosition { Bottom, Top };
   struct StatusBarInfo {

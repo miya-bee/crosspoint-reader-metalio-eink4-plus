@@ -37,7 +37,7 @@ class Xtc {
    * Load XTC file
    * @return true on success
    */
-  bool load();
+  bool load(bool keepOpen = false);
 
   /**
    * Clear cached data
@@ -58,7 +58,9 @@ class Xtc {
   std::string getAuthor() const;
   bool usesRightToLeftPageTurns() const { return loaded && parser && parser->usesRightToLeftPageTurns(); }
   bool hasChapters() const;
-  const std::vector<xtc::ChapterInfo>& getChapters();
+  uint16_t getChapterCount();
+  bool getChapter(uint16_t index, xtc::ChapterInfo& chapter);
+  int findChapterForPage(uint32_t page, xtc::ChapterInfo& chapter);
 
   // Cover image support (for sleep screen)
   std::string getCoverBmpPath() const;
@@ -81,7 +83,8 @@ class Xtc {
    * @param bufferSize Buffer size
    * @return Number of bytes read
    */
-  size_t loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize) const;
+  size_t loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize,
+                  xtc::PageLoadTiming* timing = nullptr) const;
 
   // Progress calculation
   uint8_t calculateProgress(uint32_t currentPage) const;

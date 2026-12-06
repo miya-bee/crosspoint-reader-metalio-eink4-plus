@@ -377,6 +377,15 @@ class GfxRenderer {
   // framebuffer ([0, panelHeight)). Writers subtract the origin and clip to the
   // extent, so they honor tiled-grayscale banding without per-pixel method calls.
   uint8_t* getWriteTarget() const { return _stripActive ? _stripBuf : frameBuffer; }
+  bool canWriteFrameBufferDirectly() const {
+#ifdef BOARD_HAS_PSRAM
+    if (_grayPairMsb) return false;
+#endif
+#if CROSSPOINT_GRAY_UI
+    if (grayFrameActive_) return false;
+#endif
+    return frameBuffer && !_stripActive;
+  }
   int getWriteOriginY() const { return _stripActive ? _stripY0 : 0; }
   int getWriteRows() const { return _stripActive ? _stripRows : panelHeight; }
 
@@ -603,8 +612,8 @@ class GfxRenderer {
   void displayGrayscaleBase(HalDisplay::RefreshMode fallback = HalDisplay::HALF_REFRESH) const;
   bool displayGrayscaleBase(HalDisplay::GrayscaleMode mode,
                             HalDisplay::RefreshMode fallback = HalDisplay::HALF_REFRESH) const;
-  void copyGrayscaleLsbBuffers() const;
-  void copyGrayscaleMsbBuffers() const;
+  void copyGrayscaleLsbBuffers(const uint8_t* plane = nullptr) const;
+  void copyGrayscaleMsbBuffers(const uint8_t* plane = nullptr) const;
   void displayGrayBuffer() const;
   // Active input encoding, used when drawing monochrome overlays into planes.
   bool grayPlanesAreAbsolute() const { return absoluteGrayPlanes; }

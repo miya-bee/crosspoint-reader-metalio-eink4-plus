@@ -64,7 +64,7 @@ void appendGrayCopy(HalFile& out, const uint8_t* gray, const uint16_t width, con
 
 #include "../Memory/Memory.h"
 
-bool Xtc::load() {
+bool Xtc::load(bool keepOpen) {
   LOG_DBG("XTC", "Loading XTC: %s", filepath.c_str());
 
   // Initialize parser
@@ -75,7 +75,7 @@ bool Xtc::load() {
   }
 
   // Open XTC file
-  xtc::XtcError err = parser->open(filepath.c_str());
+  xtc::XtcError err = parser->open(filepath.c_str(), keepOpen);
   if (err != xtc::XtcError::OK) {
     LOG_ERR("XTC", "Failed to load: %s", xtc::errorToString(err));
     parser.reset();
@@ -160,12 +160,14 @@ bool Xtc::hasChapters() const {
   return parser->hasChapters();
 }
 
-const std::vector<xtc::ChapterInfo>& Xtc::getChapters() {
-  static const std::vector<xtc::ChapterInfo> kEmpty;
-  if (!loaded || !parser) {
-    return kEmpty;
-  }
-  return parser->getChapters();
+uint16_t Xtc::getChapterCount() { return loaded && parser ? parser->getChapterCount() : 0; }
+
+bool Xtc::getChapter(uint16_t index, xtc::ChapterInfo& chapter) {
+  return loaded && parser && parser->getChapter(index, chapter);
+}
+
+int Xtc::findChapterForPage(uint32_t page, xtc::ChapterInfo& chapter) {
+  return loaded && parser ? parser->findChapterForPage(page, chapter) : -1;
 }
 
 std::string Xtc::getCoverBmpPath() const { return cachePath + "/cover.bmp"; }
@@ -580,11 +582,11 @@ uint8_t Xtc::getBitDepth() const {
   return parser->getBitDepth();
 }
 
-size_t Xtc::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize) const {
+size_t Xtc::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize, xtc::PageLoadTiming* timing) const {
   if (!loaded || !parser) {
     return 0;
   }
-  return const_cast<xtc::XtcParser*>(parser.get())->loadPage(pageIndex, buffer, bufferSize);
+  return const_cast<xtc::XtcParser*>(parser.get())->loadPage(pageIndex, buffer, bufferSize, timing);
 }
 
 uint8_t Xtc::calculateProgress(uint32_t currentPage) const {

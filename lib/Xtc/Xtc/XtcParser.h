@@ -12,7 +12,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "XtcTypes.h"
 
@@ -24,16 +23,22 @@ namespace xtc {
  * Reads XTC files from SD card and extracts page data.
  * Designed for ESP32-C3's limited RAM (~380KB) using streaming.
  *
- * The source file is kept closed between reads to free heap for rendering.
- * It is reopened on-demand for page table lookups and bitmap data reads.
+ * Reader sessions keep the source open; other callers may defer opening it
+ * until they need page or chapter data.
  */
+struct PageLoadTiming {
+  bool lz4 = false;
+  int64_t lz4Us = 0;
+  int64_t lz4ReadUs = 0;
+};
+
 class XtcParser {
  public:
   XtcParser();
   ~XtcParser();
 
   // File open/close
-  XtcError open(const char* filepath);
+  XtcError open(const char* filepath, bool keepOpen = false);
   void close();
 
   // Header information access
@@ -57,7 +62,7 @@ class XtcParser {
    * @param bufferSize Buffer size
    * @return Number of bytes read on success, 0 on failure
    */
-  size_t loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize);
+  size_t loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize, PageLoadTiming* timing = nullptr);
 
   /**
    * Streaming page load
@@ -77,7 +82,9 @@ class XtcParser {
   const std::string& getAuthor() const { return m_author; }
 
   bool hasChapters() const { return m_hasChapters; }
-  const std::vector<ChapterInfo>& getChapters();
+  uint16_t getChapterCount();
+  bool getChapter(uint16_t index, ChapterInfo& chapter);
+  int findChapterForPage(uint32_t page, ChapterInfo& chapter);
 
   // Error information
   XtcError getLastError() const { return m_lastError; }
@@ -90,7 +97,6 @@ class XtcParser {
   std::string m_filepath;
   bool m_isOpen;
   XtcHeader m_header;
-  std::vector<ChapterInfo> m_chapters;
   std::string m_title;
   std::string m_author;
   uint16_t m_defaultWidth;
@@ -98,6 +104,11 @@ class XtcParser {
   uint8_t m_bitDepth;  // 1 = XTC/XTG (1-bit), 2 = XTCH/XTH (2-bit)
   bool m_hasChapters;
   bool m_chaptersLoaded;
+  uint64_t m_chapterOffset = 0;
+  uint16_t m_chapterSlots = 0;
+  uint16_t m_chapterCount = 0;
+  uint16_t m_chapterCursorSlot = 0;
+  uint16_t m_chapterCursorIndex = 0;
   XtcError m_lastError;
 
   // Internal helper functions
@@ -105,10 +116,12 @@ class XtcParser {
   XtcError readFirstPageInfo();
   XtcError readTitle();
   XtcError readAuthor();
-  XtcError readChapters();
+  enum class ChapterRecord { Valid, Skip, End };
+  void loadChapterIndex();
+  ChapterRecord readChapterRecord(uint16_t slot, ChapterInfo* chapter, bool includeName = true);
   bool readPageTableEntry(uint32_t pageIndex, PageInfo& info);
 
-  // File handle management — reopen on demand, close after use
+  // File handle management
   bool ensureFileOpen();
   void closeFile();
 };

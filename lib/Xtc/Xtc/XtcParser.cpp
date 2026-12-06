@@ -10,6 +10,7 @@
 #include <FsHelpers.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#include <esp_timer.h>
 
 #include <algorithm>
 #include <cstring>
@@ -20,7 +21,7 @@ namespace {
 // Keep compressed input bounded by the page payload and read ahead for SD I/O.
 class Lz4PageInput {
  public:
-  Lz4PageInput(HalFile& file, size_t size) : file(file), unread(size) {}
+  Lz4PageInput(HalFile& file, size_t size, int64_t* readUs) : file(file), readUs(readUs), unread(size) {}
 
   size_t remaining() const { return unread + available; }
 
@@ -33,12 +34,12 @@ class Lz4PageInput {
     while (count != 0) {
       if (available == 0) {
         if (count >= sizeof(buffer)) {
-          const bool complete = static_cast<size_t>(file.read(output, count)) == count;
+          const bool complete = readFromFile(output, count);
           unread -= count;
           return complete;
         }
         available = std::min(unread, sizeof(buffer));
-        if (static_cast<size_t>(file.read(buffer, available)) != available) {
+        if (!readFromFile(buffer, available)) {
           return false;
         }
         unread -= available;
@@ -72,15 +73,44 @@ class Lz4PageInput {
   }
 
  private:
+  bool readFromFile(uint8_t* output, size_t count) {
+    const int64_t started = readUs ? esp_timer_get_time() : 0;
+    const bool complete = static_cast<size_t>(file.read(output, count)) == count;
+    if (readUs) *readUs += esp_timer_get_time() - started;
+    return complete;
+  }
+
   HalFile& file;
+  int64_t* readUs;
   size_t unread;
   size_t position = 0;
   size_t available = 0;
-  uint8_t buffer[128];
+  uint8_t buffer[1024];
 };
 
-bool decodeLz4Page(HalFile& file, size_t storedSize, uint8_t* output, size_t bitmapSize) {
-  Lz4PageInput input(file, storedSize);
+void copyLz4Match(uint8_t* destination, size_t offset, size_t count) {
+  if (offset == 1) {
+    std::memset(destination, destination[-1], count);
+    return;
+  }
+  if (count <= offset) {
+    std::memcpy(destination, destination - offset, count);
+    return;
+  }
+
+  // Seed one period, then copy from the bytes already produced. Each copy
+  // reads at most the generated prefix, so its source and destination never overlap.
+  std::memcpy(destination, destination - offset, offset);
+  size_t copied = offset;
+  while (copied < count) {
+    const size_t chunk = std::min(copied, count - copied);
+    std::memcpy(destination + copied, destination, chunk);
+    copied += chunk;
+  }
+}
+
+bool decodeLz4Page(HalFile& file, size_t storedSize, uint8_t* output, size_t bitmapSize, int64_t* readUs) {
+  Lz4PageInput input(file, storedSize, readUs);
   size_t written = 0;
   while (input.remaining() != 0) {
     uint8_t token;
@@ -107,10 +137,9 @@ bool decodeLz4Page(HalFile& file, size_t storedSize, uint8_t* output, size_t bit
         !input.readLength(match, bitmapSize - written - minMatch)) {
       return false;
     }
-    // LZ4 matches can repeat bytes produced by the same match.
-    for (size_t end = written + match + minMatch; written < end; ++written) {
-      output[written] = output[written - offset];
-    }
+    const size_t count = match + minMatch;
+    copyLz4Match(output + written, offset, count);
+    written += count;
   }
   return false;
 }
@@ -130,7 +159,7 @@ XtcParser::XtcParser()
 
 XtcParser::~XtcParser() { close(); }
 
-XtcError XtcParser::open(const char* filepath) {
+XtcError XtcParser::open(const char* filepath, bool keepOpen) {
   // Close if already open
   if (m_isOpen) {
     close();
@@ -191,9 +220,7 @@ XtcError XtcParser::open(const char* filepath) {
   m_hasChapters = (m_header.hasChapters == 1 && m_header.pageTableOffset >= sizeof(XtcHeader));
   m_chaptersLoaded = false;
 
-  // Close the source file to free its internal SdFat buffers.
-  // It will be reopened on-demand for page table lookups and bitmap reads.
-  m_file.close();
+  if (!keepOpen) m_file.close();
 
   m_isOpen = true;
   LOG_DBG("XTC", "Opened file: %s (%u pages, %dx%d)", filepath, m_header.pageCount, m_defaultWidth, m_defaultHeight);
@@ -204,7 +231,11 @@ void XtcParser::close() {
   closeFile();
   m_isOpen = false;
   m_chaptersLoaded = false;
-  m_chapters.clear();
+  m_chapterOffset = 0;
+  m_chapterSlots = 0;
+  m_chapterCount = 0;
+  m_chapterCursorSlot = 0;
+  m_chapterCursorIndex = 0;
   m_title.clear();
   m_author.clear();
   m_hasChapters = false;
@@ -376,134 +407,108 @@ bool XtcParser::readPageTableEntry(uint32_t pageIndex, PageInfo& info) {
   return true;
 }
 
-XtcError XtcParser::readChapters() {
-  m_chapters.clear();
-
-  if (!ensureFileOpen()) {
-    return XtcError::READ_ERROR;
-  }
-
-  uint8_t hasChaptersFlag = 0;
-  if (!m_file.seek(0x0B)) {
-    return XtcError::READ_ERROR;
-  }
-  if (m_file.read(&hasChaptersFlag, sizeof(hasChaptersFlag)) != sizeof(hasChaptersFlag)) {
-    return XtcError::READ_ERROR;
-  }
-
-  if (hasChaptersFlag != 1) {
-    return XtcError::OK;
-  }
-
-  uint64_t chapterOffset = 0;
-  if (!m_file.seek(0x30)) {
-    return XtcError::READ_ERROR;
-  }
-  if (m_file.read(reinterpret_cast<uint8_t*>(&chapterOffset), sizeof(chapterOffset)) != sizeof(chapterOffset)) {
-    return XtcError::READ_ERROR;
-  }
-
-  if (chapterOffset == 0) {
-    return XtcError::OK;
-  }
-
-  const uint64_t fileSize = m_file.fileSize64();
-  if (chapterOffset < sizeof(XtcHeader) || chapterOffset >= fileSize || chapterOffset + 96 > fileSize) {
-    return XtcError::OK;
-  }
-
-  // Clamp maxOffset to fileSize so bogus header values can't inflate chapterCount
-  uint64_t maxOffset = fileSize;
-  if (m_header.pageTableOffset > chapterOffset && m_header.pageTableOffset <= fileSize) {
-    maxOffset = m_header.pageTableOffset;
-  } else if (m_header.dataOffset > chapterOffset && m_header.dataOffset <= fileSize) {
-    maxOffset = m_header.dataOffset;
-  }
-
-  if (maxOffset <= chapterOffset) {
-    return XtcError::OK;
-  }
-
-  constexpr size_t chapterSize = 96;
-  const uint64_t available = maxOffset - chapterOffset;
-  const size_t chapterCount = static_cast<size_t>(available / chapterSize);
-  if (chapterCount == 0) {
-    return XtcError::OK;
-  }
-
-  if (!m_file.seek64(chapterOffset)) {
-    return XtcError::READ_ERROR;
-  }
-
-  m_chapters.reserve(chapterCount);
-  std::vector<uint8_t> chapterBuf(chapterSize);
-  for (size_t i = 0; i < chapterCount; i++) {
-    if (m_file.read(chapterBuf.data(), chapterSize) != chapterSize) {
-      return XtcError::READ_ERROR;
-    }
-
-    char nameBuf[81];
-    memcpy(nameBuf, chapterBuf.data(), 80);
-    nameBuf[80] = '\0';
-    const size_t nameLen = strnlen(nameBuf, 80);
-    std::string name(nameBuf, nameLen);
-
-    uint16_t startPage = 0;
-    uint16_t endPage = 0;
-    memcpy(&startPage, chapterBuf.data() + 0x50, sizeof(startPage));
-    memcpy(&endPage, chapterBuf.data() + 0x52, sizeof(endPage));
-
-    if (name.empty() && startPage == 0 && endPage == 0) {
-      break;
-    }
-
-    if (startPage > 0) {
-      startPage--;
-    }
-    if (endPage > 0) {
-      endPage--;
-    }
-
-    if (startPage >= m_header.pageCount) {
-      continue;
-    }
-
-    if (endPage >= m_header.pageCount) {
-      endPage = m_header.pageCount - 1;
-    }
-
-    if (startPage > endPage) {
-      continue;
-    }
-
-    ChapterInfo chapter{std::move(name), startPage, endPage};
-    m_chapters.push_back(std::move(chapter));
-  }
-
-  m_hasChapters = !m_chapters.empty();
-  LOG_DBG("XTC", "Chapters: %u", static_cast<unsigned int>(m_chapters.size()));
-  return XtcError::OK;
+namespace {
+constexpr size_t chapterRecordSize = 96;
+// List selection and action values use signed 16-bit indexes.
+constexpr uint16_t maxChapterRows = 32767;
 }
 
-const std::vector<ChapterInfo>& XtcParser::getChapters() {
-  // Lazy load chapters on first access
-  if (!m_chaptersLoaded && m_hasChapters) {
-    const XtcError err = readChapters();
-    if (err != XtcError::OK) {
-      LOG_ERR("XTC", "Failed to lazy-load chapters: %s", errorToString(err));
-      m_hasChapters = false;
-      m_chapters.clear();
-    }
-    m_chaptersLoaded = true;
-    // Close file after chapter read to free buffers for rendering
-    closeFile();
+void XtcParser::loadChapterIndex() {
+  if (m_chaptersLoaded || !m_hasChapters) return;
+  m_chaptersLoaded = true;
+  if (!ensureFileOpen()) return;
+
+  uint64_t offset = 0;
+  if (!m_file.seek64(0x30) || m_file.read(&offset, sizeof(offset)) != sizeof(offset)) return;
+  const uint64_t fileSize = m_file.fileSize64();
+  if (offset < sizeof(XtcHeader) || offset >= fileSize) return;
+
+  uint64_t end = fileSize;
+  for (uint64_t boundary : {m_header.pageTableOffset, m_header.dataOffset, m_header.thumbOffset,
+                            m_header.metadataOffset}) {
+    if (boundary > offset && boundary < end) end = boundary;
   }
-  return m_chapters;
+  const auto slots = static_cast<uint16_t>(
+      std::min<uint64_t>((end - offset) / chapterRecordSize, maxChapterRows));
+  m_chapterOffset = offset;
+  for (uint16_t slot = 0; slot < slots; ++slot) {
+    const auto record = readChapterRecord(slot, nullptr);
+    if (record == ChapterRecord::End) break;
+    ++m_chapterSlots;
+    if (record == ChapterRecord::Valid) ++m_chapterCount;
+  }
+  LOG_DBG("XTC", "Chapters: %u", static_cast<unsigned>(m_chapterCount));
+}
+
+XtcParser::ChapterRecord XtcParser::readChapterRecord(uint16_t slot, ChapterInfo* chapter, bool includeName) {
+  uint8_t record[chapterRecordSize];
+  if (!m_file.seek64(m_chapterOffset + static_cast<uint64_t>(slot) * sizeof(record)) ||
+      m_file.read(record, sizeof(record)) != sizeof(record)) {
+    return ChapterRecord::End;
+  }
+  uint16_t start, end;
+  memcpy(&start, record + 80, sizeof(start));
+  memcpy(&end, record + 82, sizeof(end));
+  if (record[0] == 0 && start == 0 && end == 0) return ChapterRecord::End;
+  if (start > 0) --start;
+  if (end > 0) --end;
+  if (start >= m_header.pageCount) return ChapterRecord::Skip;
+  end = std::min<uint16_t>(end, m_header.pageCount - 1);
+  if (start > end) return ChapterRecord::Skip;
+  if (chapter) {
+    if (includeName) {
+      const auto* name = reinterpret_cast<const char*>(record);
+      chapter->name.assign(name, strnlen(name, 80));
+    }
+    chapter->startPage = start;
+    chapter->endPage = end;
+  }
+  return ChapterRecord::Valid;
+}
+
+uint16_t XtcParser::getChapterCount() {
+  loadChapterIndex();
+  return m_chapterCount;
+}
+
+bool XtcParser::getChapter(uint16_t index, ChapterInfo& chapter) {
+  if (index >= getChapterCount() || !ensureFileOpen()) return false;
+  // In the common case all slots are valid, so seeking is direct.
+  if (m_chapterCount == m_chapterSlots) return readChapterRecord(index, &chapter) == ChapterRecord::Valid;
+  uint16_t slot = index >= m_chapterCursorIndex ? m_chapterCursorSlot : 0;
+  uint16_t logical = index >= m_chapterCursorIndex ? m_chapterCursorIndex : 0;
+  for (; slot < m_chapterSlots; ++slot) {
+    const auto result = readChapterRecord(slot, &chapter);
+    if (result == ChapterRecord::End) break;
+    if (result == ChapterRecord::Skip) continue;
+    if (logical++ == index) {
+      m_chapterCursorSlot = slot;
+      m_chapterCursorIndex = index;
+      return true;
+    }
+  }
+  return false;
+}
+
+int XtcParser::findChapterForPage(uint32_t page, ChapterInfo& chapter) {
+  if (getChapterCount() == 0 || !ensureFileOpen()) return -1;
+  int index = 0;
+  for (uint16_t slot = 0; slot < m_chapterSlots; ++slot) {
+    const auto result = readChapterRecord(slot, &chapter, false);
+    if (result == ChapterRecord::End) break;
+    if (result == ChapterRecord::Skip) continue;
+    if (page >= chapter.startPage && page <= chapter.endPage) {
+      return readChapterRecord(slot, &chapter) == ChapterRecord::Valid ? index : -1;
+    }
+    ++index;
+  }
+  return -1;
 }
 
 bool XtcParser::getPageInfo(uint32_t pageIndex, PageInfo& info) { return readPageTableEntry(pageIndex, info); }
 
-size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize) {
+size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize, PageLoadTiming* timing) {
+  if (timing) *timing = {};
   if (!m_isOpen) {
     m_lastError = XtcError::FILE_NOT_FOUND;
     return 0;
@@ -591,7 +596,14 @@ size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSiz
       m_lastError = XtcError::CORRUPTED_HEADER;
       return 0;
     }
-    if (!decodeLz4Page(m_file, pageHeader.dataSize, buffer, bitmapSize)) {
+    const int64_t decodeStarted = timing ? esp_timer_get_time() : 0;
+    const bool decoded =
+        decodeLz4Page(m_file, pageHeader.dataSize, buffer, bitmapSize, timing ? &timing->lz4ReadUs : nullptr);
+    if (timing) {
+      timing->lz4 = true;
+      timing->lz4Us = esp_timer_get_time() - decodeStarted;
+    }
+    if (!decoded) {
       m_lastError = XtcError::DECOMPRESSION_ERROR;
       return 0;
     }

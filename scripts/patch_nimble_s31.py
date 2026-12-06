@@ -101,7 +101,7 @@ def add_middleware(env):
             patched.append(True)
         return None if source.startswith(bundled_host) else node
 
-    env.AddBuildMiddleware(s31_nimble_sources)
+    env.AddBuildMiddleware(s31_nimble_sources, "*NimBLE-Arduino*")
 
 
 if "Import" in globals():

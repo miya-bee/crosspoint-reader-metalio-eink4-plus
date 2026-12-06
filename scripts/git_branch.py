@@ -8,6 +8,7 @@ Release environments are unaffected; they set CROSSPOINT_VERSION in the ini.
 
 import configparser
 import os
+import re
 import subprocess
 import sys
 
@@ -103,12 +104,28 @@ def inject_version(env):
     print(f'CrossPoint build version: {version_string}')
 
 
+def inject_firmware_filename(env):
+    filename = os.getenv('CROSSPOINT_BUILD_FILENAME', '')
+    if env['PIOENV'] != 'metalio_eink4_plus' or not re.fullmatch(r'[A-Za-z0-9_.-]+\.bin', filename):
+        return
+
+    def add_filename(build_env, node):
+        if node.srcnode().name != 'FirmwareFlasher.cpp':
+            return node
+        filename_env = build_env.Clone()
+        filename_env.Append(CPPDEFINES=[('CROSSPOINT_BUILD_FILENAME', f'\\"{filename}\\"')])
+        return filename_env.Object(node)
+
+    env.AddBuildMiddleware(add_filename, "*FirmwareFlasher.cpp")
+
+
 # PlatformIO/SCons entry point — Import and env are SCons builtins injected at runtime.
 # When run directly with Python (e.g. for validation), a lightweight fake env is used
 # so the git/version logic can be exercised without a full build.
 try:
     Import('env')           # noqa: F821  # type: ignore[name-defined]
     inject_version(env)     # noqa: F821  # type: ignore[name-defined]
+    inject_firmware_filename(env)  # noqa: F821  # type: ignore[name-defined]
 except NameError:
     class _Env(dict):
         def AddBuildMiddleware(self, _):

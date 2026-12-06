@@ -15,6 +15,9 @@
 #include "MappedInputManager.h"
 #include "activities/RenderLock.h"
 #include "components/UITheme.h"
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include "network/FirmwareFlasher.h"
+#endif
 
 namespace fui = freeink::ui;
 
@@ -22,6 +25,9 @@ namespace {
 enum MenuItem {
   ITEM_DEVICE = 0,
   ITEM_FIRMWARE,
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  ITEM_FIRMWARE_FILENAME,
+#endif
   ITEM_CHIP,
   ITEM_FLASH,
   ITEM_SD_SIZE,
@@ -47,6 +53,9 @@ static_assert(ITEM_ENUM_COUNT == AboutActivity::ITEM_COUNT, "About rows and ITEM
 constexpr StrId menuNames[AboutActivity::ITEM_COUNT] = {
     StrId::STR_ABOUT_DEVICE,
     StrId::STR_ABOUT_FIRMWARE,
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+    StrId::STR_RUNNING_FIRMWARE,
+#endif
     StrId::STR_ABOUT_CHIP,
     StrId::STR_ABOUT_FLASH,
     StrId::STR_ABOUT_SD_SIZE,
@@ -157,6 +166,12 @@ void AboutActivity::onEnter() {
   }
 #endif
   rowValues_[ITEM_FIRMWARE] = CROSSPOINT_VERSION;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  rowValues_[ITEM_FIRMWARE_FILENAME] = firmware_flash::runningFirmwareFilename();
+  if (rowValues_[ITEM_FIRMWARE_FILENAME].empty()) {
+    rowValues_[ITEM_FIRMWARE_FILENAME] = tr(STR_FIRMWARE_NAME_UNKNOWN);
+  }
+#endif
   snprintf(buf, sizeof(buf), "%s rev %u", ESP.getChipModel(), static_cast<unsigned>(ESP.getChipRevision()));
   rowValues_[ITEM_CHIP] = buf;
   snprintf(buf, sizeof(buf), "%u MB", static_cast<unsigned>(ESP.getFlashChipSize() / (1024u * 1024u)));
@@ -210,6 +225,13 @@ void AboutActivity::buildScreen(UiScreen& screen) {
   for (int i = 0; i < ITEM_COUNT; i++) {
     rowItems_[i].value = rowValues_[i].c_str();
   }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  // Use the whole row width for the two firmware strings instead of the value column.
+  for (const auto item : {ITEM_FIRMWARE, ITEM_FIRMWARE_FILENAME}) {
+    rowItems_[item].value = nullptr;
+    rowItems_[item].subtitle = rowValues_[item].c_str();
+  }
+#endif
 
   fui::ListProps props;
   props.items = rowItems_;
@@ -219,6 +241,10 @@ void AboutActivity::buildScreen(UiScreen& screen) {
   props.valueInset = 8;
   props.labelText = screen.theme().smallText;
   props.labelText.maxLines = 1;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  props.subtitleText = screen.theme().smallText;
+  props.subtitleText.maxLines = 16;
+#endif
   syncListViewport(screen, props);
   screen.list(props);
 }

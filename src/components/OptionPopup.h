@@ -5,6 +5,7 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "GfxRenderer.h"
@@ -59,9 +60,10 @@ class OptionPopup {
   // Message dialog: a wrapped body under the (optional) title, like the
   // Wi-Fi forget-network prompt. Pass an empty title for a message-only look.
   void showMessage(const char* titleStr, const char* messageStr, const char* const* options, int optionCount,
-                   int currentIndex, std::function<void(int)> onSelect) {
+                   int currentIndex, std::function<void(int)> onSelect, bool compactMessage = false) {
     show(titleStr, options, optionCount, currentIndex, std::move(onSelect));
     message = messageStr ? messageStr : "";
+    this->compactMessage = compactMessage;
   }
 
   void show(StrId titleId, std::vector<std::string> options, int currentIndex, std::function<void(int)> onSelect) {
@@ -199,10 +201,10 @@ class OptionPopup {
     props.title = title.empty() ? nullptr : title.c_str();
     props.headline = headline.empty() ? nullptr : headline.c_str();
     if (!message.empty()) {
-      props.message = message.c_str();
-      props.messageText.font = fui::GfxRendererTarget::FONT_BODY;
-      props.messageText.align = fui::TextAlign::Center;
-      props.messageText.maxLines = 6;
+      props.message = compactMessage ? nullptr : message.c_str();
+      props.messageText.font = compactMessage ? fui::GfxRendererTarget::FONT_SMALL : fui::GfxRendererTarget::FONT_BODY;
+      props.messageText.align = compactMessage ? fui::TextAlign::Left : fui::TextAlign::Center;
+      props.messageText.maxLines = compactMessage ? 16 : 6;
     }
     props.options = options;
     props.optionCount = 1;
@@ -246,8 +248,13 @@ class OptionPopup {
     const auto safe = UITheme::getInstance().getScreenSafeArea(renderer, true, false);
     const fui::Rect screen{fui::clampI16(safe.x), fui::clampI16(safe.y), fui::clampI16(safe.width),
                            fui::clampI16(safe.height)};
+    const int preferredWidth = compactMessage ? screen.width * 9 / 10 : screen.width * 3 / 4;
     const int16_t width =
-        fui::clampI16(std::min<int>(screen.width * 3 / 4, screen.width - metrics.optionPopupDialogSideMargin * 2));
+        fui::clampI16(std::min<int>(preferredWidth, screen.width - metrics.optionPopupDialogSideMargin * 2));
+    if (compactMessage && !message.empty()) {
+      const int16_t contentWidth = width - props.padding.left - props.padding.right;
+      props.contentHeight = layoutCompactMessage(target, {0, 0, contentWidth, 1}, props.messageText, message, false);
+    }
     const int singleOptionHeight = fui::optionDialogHeight(target, props, width);
     const int maxHeight = screen.height - metrics.optionPopupDialogSideMargin * 2;
     const int visibleCount = std::clamp(1 + (maxHeight - singleOptionHeight) / (props.buttonHeight + props.gap), 1,
@@ -274,7 +281,10 @@ class OptionPopup {
     // Chrome guard first, options after: route() scans newest-first, so the
     // option buttons win inside the dialog and the guard absorbs the rest.
     frame.hit(dialogRect, ACTION_CHROME, 0, fui::InputTouch);
-    fui::optionDialog(frame, dialogRect, props);
+    const auto content = fui::optionDialog(frame, dialogRect, props);
+    if (props.contentHeight > 0) {
+      layoutCompactMessage(target, content, props.messageText, message, true);
+    }
     if (visibleCount < count) {
       constexpr int16_t barWidth = 4;
       const int trackHeight = visibleCount * (props.buttonHeight + props.gap) - props.gap;
@@ -326,6 +336,7 @@ class OptionPopup {
     followSelection = true;
     onSelectCallback = std::move(onSelect);
     message.clear();
+    compactMessage = false;
     uiReady = false;
     active = count > 0;
   }
@@ -333,7 +344,73 @@ class OptionPopup {
   bool active = false;
   std::string title;
   std::string headline;
+  static int16_t layoutCompactMessage(freeink::ui::DrawTarget& target, freeink::ui::Rect area,
+                                      const freeink::ui::TextStyle& style, const std::string& message, bool draw) {
+    auto lineStyle = style;
+    lineStyle.maxLines = 1;
+    std::string text;
+    const int16_t lineHeight = target.lineHeight(style.font);
+    int16_t y = area.y;
+    const auto emit = [&](int16_t x, int16_t width, std::string_view line) {
+      if (!draw) return;
+      text.assign(line);
+      target.text({x, y, width, lineHeight}, text.c_str(), lineStyle);
+    };
+
+    // The slot summary is plain text. Each filename row has a tab between its label and value.
+    std::string_view rows(message);
+    while (!rows.empty()) {
+      const size_t end = rows.find('\n');
+      const auto row = rows.substr(0, end);
+      rows.remove_prefix(end == std::string_view::npos ? rows.size() : end + 1);
+      const size_t separator = row.find('\t');
+      if (separator == std::string_view::npos) {
+        emit(area.x, area.width, row);
+        y += lineHeight;
+        continue;
+      }
+
+      const auto label = row.substr(0, separator);
+      text.assign(label);
+      text += " x";
+      const int labelAndGap = target.measureText(style.font, text.c_str(), lineStyle).width;
+      const int gap = target.measureText(style.font, "x", lineStyle).width;
+      const int16_t indent = freeink::ui::clampI16(labelAndGap - gap);
+      int16_t filenameX = area.x + indent;
+      int16_t filenameWidth = area.width - indent;
+      emit(area.x, area.width, label);
+      if (filenameWidth < area.width / 4) {
+        // On very narrow layouts, give the filename its own full-width row.
+        y += lineHeight;
+        filenameX = area.x;
+        filenameWidth = area.width;
+      }
+
+      auto filename = row.substr(separator + 1);
+      while (!filename.empty()) {
+        size_t fit = 0;
+        size_t hyphen = 0;
+        for (size_t next = 0; next < filename.size();) {
+          ++next;
+          while (next < filename.size() && (static_cast<unsigned char>(filename[next]) & 0xC0) == 0x80) ++next;
+          text.assign(filename.substr(0, next));
+          if (fit != 0 && (next > 220 || target.measureText(style.font, text.c_str(), lineStyle).width > filenameWidth)) {
+            break;
+          }
+          fit = next;
+          if (filename[next - 1] == '-') hyphen = next;
+        }
+        const size_t split = fit < filename.size() && hyphen != 0 ? hyphen : fit;
+        emit(filenameX, filenameWidth, filename.substr(0, split));
+        filename.remove_prefix(split);
+        y += lineHeight;
+      }
+    }
+    return y - area.y;
+  }
+
   std::string message;
+  bool compactMessage = false;
   std::vector<std::string> ownedStrings;
   std::atomic<int> selectedIndex{0};
   // Only rendering moves the viewport; input queues scroll/follow requests.

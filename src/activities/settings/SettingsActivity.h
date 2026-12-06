@@ -27,6 +27,8 @@ enum class SettingAction {
   RefreshLibrary,
   CheckForUpdates,
   SdFirmwareUpdate,
+  BootOtherSlot,
+  WriteOtherSlot,
   Language,
   DownloadFonts,
   TextSettings,

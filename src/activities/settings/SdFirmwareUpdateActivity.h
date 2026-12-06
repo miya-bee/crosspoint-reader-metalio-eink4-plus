@@ -28,8 +28,12 @@ class SdFirmwareUpdateActivity : public Activity {
     FAILED,
   };
 
-  explicit SdFirmwareUpdateActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, bool recoveryMode = false)
-      : Activity("SdFirmwareUpdate", renderer, mappedInput), recoveryMode(recoveryMode) {}
+  enum class Mode { Update, Recovery, WriteOtherSlot };
+
+  explicit SdFirmwareUpdateActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                                    Mode mode = Mode::Update)
+      : Activity("SdFirmwareUpdate", renderer, mappedInput), recoveryMode(mode == Mode::Recovery),
+        writeOtherSlot(mode == Mode::WriteOtherSlot) {}
 
   void onEnter() override;
   void loop() override;
@@ -39,7 +43,10 @@ class SdFirmwareUpdateActivity : public Activity {
 
  private:
   State state = State::PICKING;
-  bool recoveryMode = false;
+  const bool recoveryMode;
+  const bool writeOtherSlot;
+  unsigned runningSlot = 0;
+  unsigned targetSlot = 0;
 
   std::string firmwarePath;
   size_t firmwareSize = 0;

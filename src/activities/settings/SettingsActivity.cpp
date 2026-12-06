@@ -10,6 +10,11 @@
 #include <Memory.h>
 #include <WiFi.h>
 
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include <esp_ota_ops.h>
+#include <esp_system.h>
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -34,11 +39,13 @@
 #include "StatusBarSettingsActivity.h"
 #include "TextSettingsActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
+#include "activities/util/ConfirmationActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
 #include "components/UITheme.h"
 #include "components/UIThemeTokens.h"
 #include "components/UiAppHelpers.h"
 #include "fontIds.h"
+#include "network/FirmwareFlasher.h"
 #include "util/PluginEvents.h"
 
 namespace fui = freeink::ui;
@@ -208,6 +215,10 @@ void SettingsActivity::rebuildSettings() {
     addAction(SettingsSection::General, StrId::STR_CHECK_UPDATES, SettingAction::CheckForUpdates);
     addAction(SettingsSection::General, StrId::STR_SD_FIRMWARE_UPDATE, SettingAction::SdFirmwareUpdate);
   }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  addAction(SettingsSection::General, StrId::STR_WRITE_OTHER_SLOT, SettingAction::WriteOtherSlot);
+  addAction(SettingsSection::General, StrId::STR_BOOT_OTHER_SLOT, SettingAction::BootOtherSlot);
+#endif
   addAction(SettingsSection::General, StrId::STR_ABOUT, SettingAction::About);
   rebuildRowItems();
 }
@@ -469,6 +480,59 @@ void SettingsActivity::toggleSelectedSetting() {
       case SettingAction::SdFirmwareUpdate:
         startActivityForResult(std::make_unique<SdFirmwareUpdateActivity>(renderer, mappedInput), resultHandler);
         break;
+      case SettingAction::WriteOtherSlot:
+        startActivityForResult(std::make_unique<SdFirmwareUpdateActivity>(
+                                   renderer, mappedInput, SdFirmwareUpdateActivity::Mode::WriteOtherSlot),
+                               resultHandler);
+        break;
+      case SettingAction::BootOtherSlot: {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+        const auto showFailure = [this] {
+          {
+            RenderLock lock;
+            GUI.drawPopup(renderer, tr(STR_BOOT_OTHER_SLOT_FAILED));
+          }
+          delay(1800);
+          requestUpdate();
+        };
+        const auto* running = esp_ota_get_running_partition();
+        const auto* target = running ? esp_ota_get_next_update_partition(running) : nullptr;
+        esp_app_desc_t description{};
+        // A freshly written image may occupy a slot with stale rollback metadata.
+        // Confirming uses the SDK's full validation of the current image bytes.
+        if (!target || target->address == running->address ||
+            esp_ota_get_partition_description(target, &description) != ESP_OK) {
+          LOG_ERR("BOOT", "No eligible alternate OTA app");
+          showFailure();
+          break;
+        }
+
+        char detail[128];
+        snprintf(detail, sizeof(detail), tr(STR_BOOT_SLOT_DETAILS),
+                 static_cast<unsigned>(running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_0),
+                 static_cast<unsigned>(target->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_0));
+        const auto runningName = firmware_flash::runningFirmwareFilename();
+        const auto targetName = firmware_flash::recordedFirmwareFilename(target);
+        const auto* unknown = tr(STR_FIRMWARE_NAME_UNKNOWN);
+        const auto body = std::string(detail) + "\n" + tr(STR_BOOT_TARGET_FIRMWARE) + "\t" +
+                          (targetName.empty() ? unknown : targetName.c_str()) + "\n" +
+                          tr(STR_RUNNING_FIRMWARE) + "\t" + (runningName.empty() ? unknown : runningName.c_str());
+        startActivityForResult(std::make_unique<ConfirmationActivity>(
+                                   renderer, mappedInput, tr(STR_BOOT_OTHER_SLOT_PROMPT), body, "", "", true),
+                               [target, showFailure](const ActivityResult& result) {
+                                 if (result.isCancelled) return;
+                                 const esp_err_t status = esp_ota_set_boot_partition(target);
+                                 if (status != ESP_OK) {
+                                   LOG_ERR("BOOT", "Slot %.16s rejected: %s", target->label, esp_err_to_name(status));
+                                   showFailure();
+                                   return;
+                                 }
+                                 LOG_INF("BOOT", "Restarting into OTA slot %.16s", target->label);
+                                 esp_restart();
+                               });
+#endif
+        break;
+      }
       case SettingAction::DownloadFonts:
         startActivityForResult(std::make_unique<FontDownloadActivity>(renderer, mappedInput),
                                [this](const ActivityResult&) {

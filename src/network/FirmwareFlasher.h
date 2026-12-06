@@ -1,7 +1,10 @@
 #pragma once
 
+#include <esp_partition.h>
+
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 // Flash a firmware image from an SD-card path into the next OTA app
 // partition, then switch otadata so the X3/X4 stock bootloader picks it up
@@ -31,6 +34,7 @@ enum class Result {
   READ_FAIL,
   ERASE_FAIL,
   WRITE_FAIL,
+  VERIFY_FAIL,
   OTADATA_FAIL,
 };
 
@@ -50,6 +54,9 @@ using ProgressCb = void (*)(size_t written, size_t total, void* ctx);
 // the defense-in-depth check.
 Result flashFromSdPath(const char* sdPath, ProgressCb onProgress, void* ctx, bool alreadyValidated = false);
 
+// As above, with mandatory validation and flash readback. Keeps boot selection intact.
+Result writeInactiveSlotFromSd(const char* sdPath, ProgressCb onProgress, void* ctx);
+
 // Full-image integrity check that mirrors the bootloader's verification:
 // header magic, segment table walk, XOR checksum, and SHA256 trailer (when
 // hash_appended == 1). Also scans for the embedded board tag (see
@@ -59,11 +66,15 @@ Result flashFromSdPath(const char* sdPath, ProgressCb onProgress, void* ctx, boo
 //
 // `partitionSize` is the size of the destination OTA partition; pass 0 to
 // skip the size-fits-partition check (e.g. when validating ahead of partition
-// lookup). Streams the file in CHUNK-sized reads; the file is rewound on
-// success so the caller can immediately reread it for flashing.
+// lookup). Streams the file in CHUNK-sized reads.
 Result validateImageFile(const char* sdPath, size_t partitionSize);
 
 const char* resultName(Result r);
+
+// SD installation name matched to the current image, or its declared build filename.
+std::string runningFirmwareFilename();
+// Name saved by the SD writer and matched against this particular OTA image.
+std::string recordedFirmwareFilename(const esp_partition_t* partition);
 
 // Returns the chip_id (esp_image_header_t offset 12) of the currently-running
 // image, or 0xFFFF if it cannot be read. Because the running slot booted

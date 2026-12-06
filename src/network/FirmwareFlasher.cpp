@@ -3,6 +3,9 @@
 #include <Arduino.h>
 #include <HalStorage.h>
 #include <Logging.h>
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include <Preferences.h>
+#endif
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
 #if __has_include(<mbedtls/sha256.h>)
@@ -33,7 +36,82 @@ constexpr size_t SHA_TRAILER = 32;
 constexpr uint8_t CHECKSUM_SEED = 0xEF;
 constexpr size_t HEADER_SIZE = 24;
 constexpr size_t SEG_HEADER_SIZE = 8;
+
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+constexpr char slotNamesNamespace[] = "cp-fw-slots";
+constexpr size_t hashHexLength = 64;
+
+const char* slotNameKey(const esp_partition_t* partition) {
+  if (!partition) return nullptr;
+  switch (partition->subtype) {
+    case ESP_PARTITION_SUBTYPE_APP_OTA_0: return "app0";
+    case ESP_PARTITION_SUBTYPE_APP_OTA_1: return "app1";
+    default: return nullptr;
+  }
+}
+
+std::string partitionDigest(const esp_partition_t* partition) {
+  uint8_t hash[32];
+  if (esp_partition_get_sha256(partition, hash) != ESP_OK) return {};
+  constexpr char hex[] = "0123456789abcdef";
+  std::string digest(hashHexLength, '0');
+  for (size_t i = 0; i < sizeof(hash); ++i) {
+    digest[i * 2] = hex[hash[i] >> 4];
+    digest[i * 2 + 1] = hex[hash[i] & 15];
+  }
+  return digest;
+}
+
+void rememberFirmwareFilename(const esp_partition_t* dest, const char* sdPath) {
+  const auto* key = slotNameKey(dest);
+  if (!key) return;
+  const auto* slash = std::strrchr(sdPath, '/');
+  const std::string record = partitionDigest(dest);
+  if (record.empty()) {
+    LOG_ERR("FLASH", "Firmware filename could not be verified for %s", key);
+    return;
+  }
+  Preferences prefs;
+  const auto value = record + (slash ? slash + 1 : sdPath);
+  if (!prefs.begin(slotNamesNamespace, false) || prefs.putString(key, value.c_str()) != value.size()) {
+    LOG_ERR("FLASH", "Could not save firmware filename for %s", key);
+  }
+}
+#endif
 }  // namespace
+
+std::string recordedFirmwareFilename(const esp_partition_t* partition) {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  const auto* key = slotNameKey(partition);
+  if (key) {
+    Preferences prefs;
+    if (prefs.begin(slotNamesNamespace, true)) {
+      const std::string value(prefs.getString(key).c_str());
+      if (value.size() > hashHexLength) {
+        const auto digest = partitionDigest(partition);
+        if (!digest.empty() && value.compare(0, hashHexLength, digest) == 0) {
+          return value.substr(hashHexLength);
+        }
+      }
+    }
+  }
+#else
+  (void)partition;
+#endif
+  return {};
+}
+
+std::string runningFirmwareFilename() {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  auto name = recordedFirmwareFilename(esp_ota_get_running_partition());
+#ifdef CROSSPOINT_BUILD_FILENAME
+  if (name.empty()) return CROSSPOINT_BUILD_FILENAME;
+#endif
+  return name;
+#else
+  return {};
+#endif
+}
 
 const char* resultName(Result r) {
   switch (r) {
@@ -69,6 +147,8 @@ const char* resultName(Result r) {
       return "ERASE_FAIL";
     case Result::WRITE_FAIL:
       return "WRITE_FAIL";
+    case Result::VERIFY_FAIL:
+      return "VERIFY_FAIL";
     case Result::OTADATA_FAIL:
       return "OTADATA_FAIL";
   }
@@ -115,24 +195,14 @@ Result feedHashAndChecksum(HalFile& file, size_t length, uint8_t* xorAccum, mbed
 }
 }  // namespace
 
-Result validateImageFile(const char* sdPath, size_t partitionSize) {
-  HalFile file;
-  if (!Storage.openFileForRead("FLASH", sdPath, file) || !file) {
-    LOG_ERR("FLASH", "validate: open failed: %s", sdPath);
-    return Result::OPEN_FAIL;
-  }
-
-  const size_t fileSize = file.fileSize();
+static Result validateOpenImage(HalFile& file, size_t partitionSize) {
+  const uint64_t size = file.fileSize64();
+  if (size > SIZE_MAX || (partitionSize > 0 && size > partitionSize)) return Result::TOO_LARGE;
+  const size_t fileSize = static_cast<size_t>(size);
   if (fileSize < MIN_FIRMWARE_SIZE) {
     LOG_ERR("FLASH", "validate: too small: %u", static_cast<unsigned>(fileSize));
     file.close();
     return Result::TOO_SMALL;
-  }
-  if (partitionSize > 0 && fileSize > partitionSize) {
-    LOG_ERR("FLASH", "validate: too large: %u > %u", static_cast<unsigned>(fileSize),
-            static_cast<unsigned>(partitionSize));
-    file.close();
-    return Result::TOO_LARGE;
   }
 
   uint8_t header[HEADER_SIZE];
@@ -274,30 +344,30 @@ Result validateImageFile(const char* sdPath, size_t partitionSize) {
   }
 
   mbedtls_sha256_free(&shaCtx);
-  file.close();
   return Result::OK;
 }
 
-Result flashFromSdPath(const char* sdPath, ProgressCb onProgress, void* ctx, bool alreadyValidated) {
+Result validateImageFile(const char* sdPath, size_t partitionSize) {
+  HalFile file;
+  if (!Storage.openFileForRead("FLASH", sdPath, file) || !file) {
+    LOG_ERR("FLASH", "validate: open failed: %s", sdPath);
+    return Result::OPEN_FAIL;
+  }
+  return validateOpenImage(file, partitionSize);
+}
+
+static Result flashFromSd(const char* sdPath, ProgressCb onProgress, void* ctx, bool alreadyValidated,
+                          bool switchBootSlot) {
   // Resolve destination first so we can size-check during validation. The full image-integrity
   // pass below verifies header, segment table, XOR checksum and SHA256 trailer end-to-end before
   // we touch otadata, so a truncated/corrupted .bin can never become the next boot target.
-  const esp_partition_t* dest = esp_ota_get_next_update_partition(nullptr);
-  if (!dest) {
+  const auto* running = esp_ota_get_running_partition();
+  const auto* dest = running ? esp_ota_get_next_update_partition(running) : nullptr;
+  const auto* boot = switchBootSlot ? nullptr : esp_ota_get_boot_partition();
+  if (!dest || dest->address == running->address ||
+      (!switchBootSlot && (!boot || boot->address != running->address))) {
     LOG_ERR("FLASH", "no next-update partition");
     return Result::NO_PARTITION;
-  }
-
-  // When the caller already ran validateImageFile() against this same partition
-  // size (e.g. SdFirmwareUpdateActivity validates before the confirmation
-  // prompt), skip the redundant integrity scan. We still keep the partition
-  // lookup so the rest of the flashing path stays unchanged.
-  if (!alreadyValidated) {
-    const Result validateRes = validateImageFile(sdPath, dest->size);
-    if (validateRes != Result::OK) {
-      LOG_ERR("FLASH", "image validation failed: %s", resultName(validateRes));
-      return validateRes;
-    }
   }
 
   HalFile file;
@@ -306,7 +376,15 @@ Result flashFromSdPath(const char* sdPath, ProgressCb onProgress, void* ctx, boo
     return Result::OPEN_FAIL;
   }
 
-  const size_t firmwareSize = file.fileSize();
+  const uint64_t size = file.fileSize64();
+  if (size > dest->size) return Result::TOO_LARGE;
+  if (size < MIN_FIRMWARE_SIZE) return Result::TOO_SMALL;
+  if (!alreadyValidated) {
+    const auto checked = validateOpenImage(file, dest->size);
+    if (checked != Result::OK) return checked;
+    if (!file.seek64(0)) return Result::READ_FAIL;
+  }
+  const size_t firmwareSize = static_cast<size_t>(size);
   LOG_INF("FLASH", "src=%s size=%u dest=%s @0x%x partsize=%u", sdPath, static_cast<unsigned>(firmwareSize), dest->label,
           static_cast<unsigned>(dest->address), static_cast<unsigned>(dest->size));
 
@@ -348,17 +426,39 @@ Result flashFromSdPath(const char* sdPath, ProgressCb onProgress, void* ctx, boo
       file.close();
       return Result::WRITE_FAIL;
     }
+    if (!switchBootSlot) {
+      uint8_t verify[256];
+      for (size_t offset = 0; offset < want; offset += sizeof(verify)) {
+        const size_t bytes = std::min(sizeof(verify), want - offset);
+        if (esp_partition_read(dest, streamPos + offset, verify, bytes) != ESP_OK ||
+            std::memcmp(verify, buffer.get() + offset, bytes) != 0) {
+          LOG_ERR("FLASH", "readback mismatch at %u", static_cast<unsigned>(streamPos + offset));
+          return Result::VERIFY_FAIL;
+        }
+      }
+    }
     streamPos += want;
     if (onProgress) onProgress(streamPos, firmwareSize, ctx);
     delay(1);
   }
   file.close();
 
-  if (!ota_boot::switchTo(dest)) {
+  if (switchBootSlot && !ota_boot::switchTo(dest)) {
     LOG_ERR("FLASH", "otadata switch failed");
     return Result::OTADATA_FAIL;
   }
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  rememberFirmwareFilename(dest, sdPath);
+#endif
   return Result::OK;
+}
+
+Result flashFromSdPath(const char* sdPath, ProgressCb onProgress, void* ctx, bool alreadyValidated) {
+  return flashFromSd(sdPath, onProgress, ctx, alreadyValidated, true);
+}
+
+Result writeInactiveSlotFromSd(const char* sdPath, ProgressCb onProgress, void* ctx) {
+  return flashFromSd(sdPath, onProgress, ctx, false, false);
 }
 
 }  // namespace firmware_flash

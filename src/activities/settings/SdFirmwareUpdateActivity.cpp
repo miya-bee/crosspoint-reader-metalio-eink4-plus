@@ -7,6 +7,8 @@
 #include <Logging.h>
 #include <esp_ota_ops.h>
 
+#include <cstdio>
+
 #include "MappedInputManager.h"
 #include "activities/home/FileBrowserActivity.h"
 #include "activities/util/ConfirmationActivity.h"
@@ -71,25 +73,34 @@ bool SdFirmwareUpdateActivity::validateFirmware() {
     errorMessage = tr(STR_FIRMWARE_FILE_OPEN_FAILED);
     return false;
   }
-  firmwareSize = file.fileSize();
+  const uint64_t fileSize = file.fileSize64();
   file.close();
 
   // Resolve the next-update partition directly via the OTA API. Previously this
   // probed via Update.begin(firmwareSize)/Update.abort() to learn the partition
   // size, which had the side effect of erasing partition state and was wasted
   // work since we only need the size bound for validation here.
-  const esp_partition_t* dest = esp_ota_get_next_update_partition(nullptr);
-  if (!dest) {
+  const auto* running = esp_ota_get_running_partition();
+  const auto* dest = running ? esp_ota_get_next_update_partition(running) : nullptr;
+  const auto* boot = writeOtherSlot ? esp_ota_get_boot_partition() : nullptr;
+  if (!dest || dest->address == running->address ||
+      (writeOtherSlot && (!boot || boot->address != running->address))) {
     LOG_ERR("FW", "no next-update partition available");
     errorMessage = tr(STR_INVALID_FIRMWARE);
     return false;
   }
   const size_t partitionLimit = dest->size;
-  if (firmwareSize > partitionLimit) {
-    LOG_ERR("FW", "firmware (%u bytes) exceeds partition (%u bytes)", static_cast<unsigned>(firmwareSize),
+  if (fileSize > partitionLimit) {
+    LOG_ERR("FW", "firmware (%llu bytes) exceeds partition (%u bytes)", static_cast<unsigned long long>(fileSize),
             static_cast<unsigned>(partitionLimit));
     errorMessage = tr(STR_FIRMWARE_TOO_LARGE);
     return false;
+  }
+
+  firmwareSize = static_cast<size_t>(fileSize);
+  if (writeOtherSlot) {
+    runningSlot = static_cast<unsigned>(running->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_0);
+    targetSlot = static_cast<unsigned>(dest->subtype - ESP_PARTITION_SUBTYPE_APP_OTA_0);
   }
 
   // Run the same end-to-end integrity check (header / segment table / XOR checksum / SHA256
@@ -119,13 +130,21 @@ void SdFirmwareUpdateActivity::promptConfirmation() {
     state = State::CONFIRMING;
   }
   // Show "Update firmware?" with the file path as the body line.
-  std::string heading = tr(STR_FIRMWARE_UPDATE_PROMPT);
+  std::string heading = writeOtherSlot ? tr(STR_WRITE_OTHER_SLOT_PROMPT) : tr(STR_FIRMWARE_UPDATE_PROMPT);
   // Use the basename only to keep the body short.
   std::string body = firmwarePath;
   const auto pos = body.find_last_of('/');
   if (pos != std::string::npos) body = body.substr(pos + 1);
+  if (writeOtherSlot) {
+    char detail[128];
+    snprintf(detail, sizeof(detail), tr(STR_WRITE_SLOT_DETAILS), runningSlot, targetSlot);
+    const auto runningName = firmware_flash::runningFirmwareFilename();
+    body = std::string(detail) + "\n" + tr(STR_SELECTED_FIRMWARE) + "\t" + body + "\n" +
+           tr(STR_RUNNING_FIRMWARE) + "\t" +
+           (runningName.empty() ? tr(STR_FIRMWARE_NAME_UNKNOWN) : runningName.c_str());
+  }
 
-  startActivityForResult(std::make_unique<ConfirmationActivity>(renderer, mappedInput, heading, body),
+  startActivityForResult(std::make_unique<ConfirmationActivity>(renderer, mappedInput, heading, body, "", "", writeOtherSlot),
                          [this](const ActivityResult& result) { onConfirmationResult(result); });
 }
 
@@ -174,7 +193,8 @@ void SdFirmwareUpdateActivity::performUpdate() {
   // pre-confirmation pass. The alreadyValidated parameter on the API stays
   // for callers (e.g. an OTA staging path) where the same byte stream was
   // just hashed and there's no removable-media gap.
-  const auto result = firmware_flash::flashFromSdPath(firmwarePath.c_str(), progressCb, this);
+  const auto result = writeOtherSlot ? firmware_flash::writeInactiveSlotFromSd(firmwarePath.c_str(), progressCb, this)
+                                     : firmware_flash::flashFromSdPath(firmwarePath.c_str(), progressCb, this);
   if (result != firmware_flash::Result::OK) {
     LOG_ERR("FW", "flash failed: %s", firmware_flash::resultName(result));
     // BAD_CHIP / WRONG_BOARD here is the TOCTOU re-validation catching a
@@ -189,18 +209,19 @@ void SdFirmwareUpdateActivity::performUpdate() {
     return;
   }
 
-  LOG_INF("FW", "SD firmware update complete, restarting");
+  LOG_INF("FW", "SD firmware write complete (switch boot slot: %u)", static_cast<unsigned>(!writeOtherSlot));
   {
     RenderLock lock(*this);
     state = State::SUCCESS;
   }
   requestUpdateAndWait();
+  if (writeOtherSlot) return;
   delay(1500);
   ESP.restart();
 }
 
 void SdFirmwareUpdateActivity::loop() {
-  if (state == State::FAILED) {
+  if (state == State::FAILED || (writeOtherSlot && state == State::SUCCESS)) {
     int x = 0;
     int y = 0;
     if (mappedInput.wasPressed(MappedInputManager::Button::Back) ||
@@ -223,7 +244,8 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
 
   renderer.clearScreen();
 
-  const char* headerText = recoveryMode ? tr(STR_RECOVERY_MODE) : tr(STR_SD_FIRMWARE_UPDATE);
+  const char* headerText =
+      recoveryMode ? tr(STR_RECOVERY_MODE) : writeOtherSlot ? tr(STR_WRITE_OTHER_SLOT) : tr(STR_SD_FIRMWARE_UPDATE);
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, headerText);
 
   const auto lineHeight = renderer.getLineHeight(UI_10_FONT_ID);
@@ -249,7 +271,8 @@ void SdFirmwareUpdateActivity::render(RenderLock&&) {
     const int hintY = top + lineHeight + metrics.verticalSpacing;
     const Rect hintBounds{metrics.contentSidePadding, hintY, pageWidth - metrics.contentSidePadding * 2,
                           pageHeight - hintY};
-    UITheme::drawCenteredWrappedText(renderer, hintBounds, UI_10_FONT_ID, tr(STR_RESTARTING_HINT), 3, true,
+    UITheme::drawCenteredWrappedText(renderer, hintBounds, UI_10_FONT_ID,
+                                     writeOtherSlot ? tr(STR_WRITE_OTHER_SLOT_DONE) : tr(STR_RESTARTING_HINT), 3, true,
                                      EpdFontFamily::REGULAR, UITheme::TextVerticalAlignment::TOP);
   } else if (state == State::FAILED) {
     renderer.drawCenteredText(UI_10_FONT_ID, top, tr(STR_UPDATE_FAILED), true, EpdFontFamily::BOLD);

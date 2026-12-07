@@ -8,10 +8,38 @@
 
 #include "ReaderActivity.h"
 
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+#include <HalMemory.h>
+
+#include <atomic>
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+#endif
+
 class XtcReaderActivity final : public ReaderActivity {
   std::shared_ptr<Xtc> xtc;
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
-  std::unique_ptr<uint8_t, decltype(&std::free)> bookPageBuffer{nullptr, &std::free};
+  enum class PrefetchState { Idle, Pending, Ready };
+
+  HalMemory::PsramBuffer bookPageBuffer;
+  HalMemory::PsramBuffer prefetchBuffer;
+  bool prefetchDisabled = false;
+  TaskHandle_t prefetchTask = nullptr;
+  StaticSemaphore_t prefetchStoppedStorage{};
+  SemaphoreHandle_t prefetchStopped = nullptr;
+  std::atomic<PrefetchState> prefetchState{PrefetchState::Idle};
+  std::atomic<bool> cancelPrefetch{false};
+  std::atomic<bool> stopPrefetch{false};
+  // Pending belongs to the worker. Ready and Idle belong to the render task.
+  uint32_t prefetchPage = 0;
+  size_t prefetchCapacity = 0;
+  size_t nextPrefetchCapacity = 0;
+
+  void schedulePrefetch(uint32_t page, size_t capacity);
+  bool usePrefetch(uint32_t page);
+  void runPrefetch();
+  void stopPrefetchWorker();
 #endif
   uint32_t currentPage = 0;
   mutable xtc::ChapterInfo currentChapter{};
@@ -36,7 +64,7 @@ class XtcReaderActivity final : public ReaderActivity {
   std::string getBookAuthor() const override { return xtc ? xtc->getAuthor() : ""; }
   std::string getBookThumbBmpPath() const override { return xtc ? xtc->getThumbBmpPath() : ""; }
   bool handleFormatInput() override;
-  bool reversePageSwipes() const override { return xtc && xtc->usesRightToLeftPageTurns(); }
+  bool usesRightToLeftPageTurns() const override { return xtc && xtc->usesRightToLeftPageTurns(); }
   void renderBook() override;
   void applyInitialOrientation() override;
 
@@ -44,7 +72,8 @@ class XtcReaderActivity final : public ReaderActivity {
   explicit XtcReaderActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string bookPath,
                              bool allowFastInitialRefresh)
       : ReaderActivity("XtcReader", renderer, mappedInput, std::move(bookPath), allowFastInitialRefresh) {}
-  ~XtcReaderActivity() override = default;
+  ~XtcReaderActivity() override;
+  void onExit() override;
 
   bool pageTurn(bool isForward) override;
   bool skipPages(int amount) override;

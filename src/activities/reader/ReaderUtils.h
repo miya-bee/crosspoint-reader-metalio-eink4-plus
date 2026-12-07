@@ -108,8 +108,7 @@ inline bool isInMenuTapZone(const int width, const int height, const int x, cons
 }
 
 inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& renderer, const MappedInputManager& input,
-                                         const bool rtlBook = false, const bool reserveReaderMenuTap = true,
-                                         const bool reverseSwipes = false) {
+                                         const bool rtlBook = false, const bool reserveReaderMenuTap = true) {
   TouchPageTurn result{false, false, 0};
   if (!SETTINGS.touchReaderControls || !input.hasTouch()) {
     return result;
@@ -118,10 +117,9 @@ inline TouchPageTurn detectTouchPageTurn(const GfxRenderer& renderer, const Mapp
   // A slow swipe never becomes a long-press chapter skip.
   const auto dir = input.wasSwipe();
   if (dir != MappedInputManager::SwipeDir::None) {
-    const bool swipeRightToAdvance = rtlBook || reverseSwipes;
-    result.next = dir == (swipeRightToAdvance ? MappedInputManager::SwipeDir::Right : MappedInputManager::SwipeDir::Left) &&
+    result.next = dir == (rtlBook ? MappedInputManager::SwipeDir::Right : MappedInputManager::SwipeDir::Left) &&
                   gestureAllowsSwipe(SETTINGS.pageTurnGesture);
-    result.prev = dir == (swipeRightToAdvance ? MappedInputManager::SwipeDir::Left : MappedInputManager::SwipeDir::Right) &&
+    result.prev = dir == (rtlBook ? MappedInputManager::SwipeDir::Left : MappedInputManager::SwipeDir::Right) &&
                   gestureAllowsSwipe(SETTINGS.previousPageGesture);
     return result;
   }

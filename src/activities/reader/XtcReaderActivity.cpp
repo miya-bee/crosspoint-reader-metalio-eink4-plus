@@ -23,6 +23,109 @@
 #include <esp_timer.h>
 #endif
 
+XtcReaderActivity::~XtcReaderActivity() {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  stopPrefetchWorker();
+#endif
+}
+
+void XtcReaderActivity::onExit() {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  stopPrefetchWorker();
+  bookPageBuffer.reset();
+#endif
+  ReaderActivity::onExit();
+}
+
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+void XtcReaderActivity::schedulePrefetch(uint32_t page, size_t capacity) {
+  if (prefetchDisabled || page >= xtc->getPageCount() || prefetchState.load() != PrefetchState::Idle) return;
+
+  if (!prefetchTask) {
+    prefetchBuffer = HalMemory::allocatePsram(capacity);
+    if (prefetchBuffer) {
+      prefetchCapacity = capacity;
+      prefetchStopped = xSemaphoreCreateBinaryStatic(&prefetchStoppedStorage);
+      constexpr uint32_t stackBytes = 6144;
+      const auto entry = [](void* context) { static_cast<XtcReaderActivity*>(context)->runPrefetch(); };
+      if (xTaskCreate(entry, "XtcPrefetch", stackBytes, this, tskIDLE_PRIORITY + 1, &prefetchTask) != pdPASS) {
+        prefetchTask = nullptr;
+      }
+    }
+    if (!prefetchTask) {
+      prefetchBuffer.reset();
+      prefetchDisabled = true;
+      LOG_INF("XTC_PREFETCH", "build=div33 disabled=allocation bytes=%u", static_cast<unsigned>(capacity));
+      return;
+    }
+    LOG_INF("XTC_PREFETCH", "build=div33 reserved=%u psram_max=%u", static_cast<unsigned>(capacity),
+            static_cast<unsigned>(HalMemory::getPsramHeap().largestBlockBytes));
+  }
+
+  prefetchPage = page;
+  cancelPrefetch.store(false);
+  prefetchState.store(PrefetchState::Pending);
+  xTaskNotifyGive(prefetchTask);
+}
+
+bool XtcReaderActivity::usePrefetch(uint32_t page) {
+  const auto state = prefetchState.load();
+  if (state == PrefetchState::Pending) {
+    cancelPrefetch.store(true);
+    return false;
+  }
+  if (state != PrefetchState::Ready) return false;
+
+  const bool hit = prefetchPage == page;
+  if (hit) bookPageBuffer.swap(prefetchBuffer);
+  prefetchState.store(PrefetchState::Idle);
+  return hit;
+}
+
+void XtcReaderActivity::runPrefetch() {
+  // The worker owns its own parser and never accesses the reader's file handle.
+  {
+    xtc::XtcParser parser;
+    bool opened = false;
+    bool openAttempted = false;
+    while (true) {
+      ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+      if (stopPrefetch.load()) break;
+      const uint32_t page = prefetchPage;
+      const int64_t started = esp_timer_get_time();
+      size_t bytes = 0;
+      if (!cancelPrefetch.load()) {
+        if (!openAttempted) {
+          openAttempted = true;
+          opened = parser.open(bookPath.c_str(), true) == xtc::XtcError::OK;
+        }
+        if (opened) {
+          bytes = parser.loadPage(page, prefetchBuffer.get(), prefetchCapacity, nullptr, &cancelPrefetch);
+        }
+      }
+      const bool cancelled = cancelPrefetch.load();
+      prefetchState.store(bytes != 0 && !cancelled ? PrefetchState::Ready : PrefetchState::Idle);
+      LOG_DBG("XTC_PREFETCH", "build=div33 page=%lu bytes=%u cancelled=%u worker_us=%lld",
+              static_cast<unsigned long>(page + 1), static_cast<unsigned>(bytes), static_cast<unsigned>(cancelled),
+              static_cast<long long>(esp_timer_get_time() - started));
+    }
+  }
+  LOG_DBG("XTC_PREFETCH", "build=div33 worker_stack_min=%u", static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)));
+  xSemaphoreGive(prefetchStopped);
+  vTaskDelete(nullptr);
+}
+
+void XtcReaderActivity::stopPrefetchWorker() {
+  if (!prefetchTask) return;
+  cancelPrefetch.store(true);
+  stopPrefetch.store(true);
+  xTaskNotifyGive(prefetchTask);
+  xSemaphoreTake(prefetchStopped, portMAX_DELAY);
+  prefetchTask = nullptr;
+  prefetchBuffer.reset();
+}
+#endif
+
 bool XtcReaderActivity::loadBook() {
   auto loadedXtc = makeUniqueNoThrow<Xtc>(bookPath, "/.crosspoint");
   if (!loadedXtc) {
@@ -34,6 +137,10 @@ bool XtcReaderActivity::loadBook() {
     return false;
   }
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  stopPrefetchWorker();
+  stopPrefetch.store(false);
+  prefetchState.store(PrefetchState::Idle);
+  prefetchDisabled = false;
   bookPageBuffer.reset();
 #endif
   xtc = std::move(loadedXtc);
@@ -44,6 +151,9 @@ bool XtcReaderActivity::loadBook() {
 }
 
 void XtcReaderActivity::openChapterSelection() {
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  cancelPrefetch.store(true);
+#endif
   if (xtc && xtc->getChapterCount() != 0) {
     startActivityForResult(std::make_unique<XtcReaderChapterSelectionActivity>(renderer, mappedInput, xtc, currentPage),
                            [this](const ActivityResult& result) {
@@ -86,8 +196,14 @@ void XtcReaderActivity::renderBook() {
     return;
   }
 
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  nextPrefetchCapacity = 0;
+#endif
   renderPage();
   saveProgress();
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (nextPrefetchCapacity) schedulePrefetch(currentPage + 1, nextPrefetchCapacity);
+#endif
 }
 
 XtcReaderActivity::StatusBarInfo XtcReaderActivity::getStatusBarInfo() const {
@@ -181,9 +297,14 @@ void XtcReaderActivity::renderPage() {
   int64_t pageAllocationUs = 0;
   if (!pageBufferReused) {
     const int64_t allocationStarted = esp_timer_get_time();
-    bookPageBuffer.reset(static_cast<uint8_t*>(std::malloc(pageBufferSize)));
+    bookPageBuffer = HalMemory::allocatePsram(pageBufferSize);
+    if (!bookPageBuffer) {
+      prefetchDisabled = true;
+      bookPageBuffer.reset(static_cast<uint8_t*>(std::malloc(pageBufferSize)));
+    }
     pageAllocationUs = esp_timer_get_time() - allocationStarted;
   }
+  const bool prefetchHit = usePrefetch(currentPage);
   uint8_t* const pageBuffer = bookPageBuffer.get();
 #else
   uint8_t* const pageBuffer = static_cast<uint8_t*>(malloc(pageBufferSize));
@@ -199,7 +320,8 @@ void XtcReaderActivity::renderPage() {
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
   xtc::PageLoadTiming loadTiming;
   const int64_t loadStarted = esp_timer_get_time();
-  const size_t bytesRead = xtc->loadPage(currentPage, pageBuffer, pageBufferSize, &loadTiming);
+  loadTiming.lz4 = prefetchHit;
+  const size_t bytesRead = prefetchHit ? pageBufferSize : xtc->loadPage(currentPage, pageBuffer, pageBufferSize, &loadTiming);
   const int64_t loadFinished = esp_timer_get_time();
 #else
   const size_t bytesRead = xtc->loadPage(currentPage, pageBuffer, pageBufferSize);
@@ -219,6 +341,7 @@ void XtcReaderActivity::renderPage() {
   renderer.clearScreen();
 
 #if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  if (loadTiming.lz4) nextPrefetchCapacity = pageBufferSize;
   const auto statusBarMode = SETTINGS.statusBarSpec().xtcMode;
   int overlayX = 0, overlayY = 0, overlayWidth = 0, overlayHeight = 0;
   if (bitDepth != 2 && statusBarMode != CrossPointSettings::XTC_STATUS_BAR_HIDE) {
@@ -272,23 +395,24 @@ void XtcReaderActivity::renderPage() {
   const auto reportTiming = [&](const char* path, bool cleanup, int64_t prepUs, int64_t updateUs, int64_t end) {
     const auto [left, top, width, height] = pageRect;
     LOG_INF("XTC_TIMING",
-            "build=div23 page=%lu bits=%u compression=%s size=%ux%u output=%dx%d enlarged=%u path=%s "
-            "cleanup_page=%u load_us=%lld lz4_us=%lld prep_us=%lld update_us=%lld total_us=%lld",
+            "build=div33 page=%lu bits=%u compression=%s size=%ux%u output=%dx%d enlarged=%u path=%s "
+            "cleanup_page=%u load_us=%lld lz4_us=%lld prep_us=%lld update_us=%lld total_us=%lld prefetch_hit=%u",
             static_cast<unsigned long>(currentPage + 1), static_cast<unsigned>(bitDepth),
             loadTiming.lz4 ? "lz4" : "none", static_cast<unsigned>(pageWidth), static_cast<unsigned>(pageHeight),
             width, height, static_cast<unsigned>(width > pageWidth || height > pageHeight), path,
             static_cast<unsigned>(cleanup), static_cast<long long>(loadFinished - loadStarted),
             static_cast<long long>(loadTiming.lz4Us), static_cast<long long>(prepUs),
-            static_cast<long long>(updateUs), static_cast<long long>(end - renderStarted));
-    if (loadTiming.lz4) {
-      LOG_INF("XTC_LZ4_STAGES", "build=div23 page=%lu sd_us=%lld compute_us=%lld",
+            static_cast<long long>(updateUs), static_cast<long long>(end - renderStarted),
+            static_cast<unsigned>(prefetchHit));
+    if (loadTiming.lz4 && !prefetchHit) {
+      LOG_INF("XTC_LZ4_STAGES", "build=div33 page=%lu sd_us=%lld compute_us=%lld",
               static_cast<unsigned long>(currentPage + 1), static_cast<long long>(loadTiming.lz4ReadUs),
               static_cast<long long>(loadTiming.lz4Us - loadTiming.lz4ReadUs));
     }
-    LOG_INF("XTC_BUFFER", "build=div23 page=%lu reused=%u bytes=%lu alloc_us=%lld",
+    LOG_INF("XTC_BUFFER", "build=div33 page=%lu reused=%u bytes=%lu alloc_us=%lld",
             static_cast<unsigned long>(currentPage + 1), static_cast<unsigned>(pageBufferReused),
             static_cast<unsigned long>(pageBufferSize), static_cast<long long>(pageAllocationUs));
-    LOG_INF("CPU_CLOCK", "build=div23 phase=render page=%lu start_mhz=%u",
+    LOG_INF("CPU_CLOCK", "build=div33 phase=render page=%lu start_mhz=%u",
             static_cast<unsigned long>(currentPage + 1), renderFrequency);
   };
 #endif
@@ -587,7 +711,7 @@ void XtcReaderActivity::renderPage() {
                  baseStarted - loadFinished + grayStarted - baseFinished,
                  baseFinished - baseStarted + grayFinished - grayStarted, renderFinished);
     LOG_INF("XTCH_STAGES",
-            "build=div23 page=%lu bw_ms=%lld snapshot_ms=%lld lsb_ms=%lld msb_ms=%lld plane_copy_ms=%lld",
+            "build=div33 page=%lu bw_ms=%lld snapshot_ms=%lld lsb_ms=%lld msb_ms=%lld plane_copy_ms=%lld",
             static_cast<unsigned long>(currentPage + 1),
             static_cast<long long>((baseStarted - loadFinished) / 1000),
             static_cast<long long>((snapshotFinished - baseFinished) / 1000),
@@ -723,7 +847,7 @@ void XtcReaderActivity::renderPage() {
   const int64_t renderFinished = esp_timer_get_time();
   reportTiming(monoTiled ? "mono_tile" : monoDirect ? "mono_direct" : "pixel", periodicCleanup,
                displayStarted - loadFinished, renderFinished - displayStarted, renderFinished);
-  LOG_INF("XTC_MONO_STAGES", "build=div23 page=%lu draw_us=%lld overlay_us=%lld",
+  LOG_INF("XTC_MONO_STAGES", "build=div33 page=%lu draw_us=%lld overlay_us=%lld",
           static_cast<unsigned long>(currentPage + 1),
           static_cast<long long>(monoDrawFinished - monoDrawStarted),
           static_cast<long long>(displayStarted - overlayStarted));

@@ -242,8 +242,7 @@ void ReaderActivity::loop() {
   if (handleFormatInput()) return;
   if (handleBackNavigation()) return;
 
-  const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, /*rtlBook=*/false,
-                                                     /*reserveReaderMenuTap=*/true, reversePageSwipes());
+  const auto touch = ReaderUtils::detectTouchPageTurn(renderer, mappedInput, usesRightToLeftPageTurns());
   auto [prevTriggered, nextTriggered, fromTilt] = ReaderUtils::detectPageTurn(mappedInput);
   prevTriggered = prevTriggered || touch.prev;
   nextTriggered = nextTriggered || touch.next;

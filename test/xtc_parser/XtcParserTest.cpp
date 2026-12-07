@@ -136,6 +136,29 @@ TEST(XtcParser, RejectsLz4PageWithDifferentWidthThanFirstPage) {
   EXPECT_EQ(parser.getLastError(), XtcError::CORRUPTED_HEADER);
 }
 
+TEST(XtcParser, SpeculativeLoadSkipsUncompressedPagesAndHonorsCancellation) {
+  uint8_t output[8]{};
+  std::atomic<bool> cancelled{false};
+  Storage.setFile(kPath, buildBook(XTC_MAGIC, XTG_MAGIC));
+
+  XtcParser parser;
+  ASSERT_EQ(parser.open(kPath), XtcError::OK);
+  EXPECT_EQ(parser.loadPage(0, output, sizeof(output), nullptr, &cancelled), 0u);
+  ASSERT_EQ(parser.loadPage(0, output, sizeof(output)), sizeof(output));
+  EXPECT_EQ(output[0], kFill);
+  parser.close();
+
+  Storage.setFile(kPath, buildCompressedBook(XTC_MAGIC, XTG_MAGIC, {0x80, 1, 2, 3, 4, 5, 6, 7, 8}));
+  ASSERT_EQ(parser.open(kPath), XtcError::OK);
+  cancelled.store(true);
+  EXPECT_EQ(parser.loadPage(0, output, sizeof(output), nullptr, &cancelled), 0u);
+  EXPECT_EQ(output[0], kFill);
+  cancelled.store(false);
+  ASSERT_EQ(parser.loadPage(0, output, sizeof(output), nullptr, &cancelled), sizeof(output));
+  EXPECT_EQ(output[0], 1);
+  EXPECT_EQ(output[7], 8);
+}
+
 struct DepthCase {
   const char* name;
   uint32_t containerMagic;

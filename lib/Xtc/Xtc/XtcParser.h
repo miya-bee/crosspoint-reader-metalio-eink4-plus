@@ -9,6 +9,7 @@
 
 #include <HalStorage.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -62,7 +63,9 @@ class XtcParser {
    * @param bufferSize Buffer size
    * @return Number of bytes read on success, 0 on failure
    */
-  size_t loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize, PageLoadTiming* timing = nullptr);
+  // A cancellation flag selects speculative LZ4-only reads.
+  size_t loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize, PageLoadTiming* timing = nullptr,
+                  const std::atomic<bool>* cancelPrefetch = nullptr);
 
   /**
    * Streaming page load

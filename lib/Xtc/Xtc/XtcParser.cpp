@@ -21,7 +21,8 @@ namespace {
 // Keep compressed input bounded by the page payload and read ahead for SD I/O.
 class Lz4PageInput {
  public:
-  Lz4PageInput(HalFile& file, size_t size, int64_t* readUs) : file(file), readUs(readUs), unread(size) {}
+  Lz4PageInput(HalFile& file, size_t size, int64_t* readUs, const std::atomic<bool>* cancel)
+      : file(file), readUs(readUs), cancel(cancel), unread(size) {}
 
   size_t remaining() const { return unread + available; }
 
@@ -33,7 +34,7 @@ class Lz4PageInput {
     }
     while (count != 0) {
       if (available == 0) {
-        if (count >= sizeof(buffer)) {
+        if (!cancel && count >= sizeof(buffer)) {
           const bool complete = readFromFile(output, count);
           unread -= count;
           return complete;
@@ -74,6 +75,7 @@ class Lz4PageInput {
 
  private:
   bool readFromFile(uint8_t* output, size_t count) {
+    if (cancel && cancel->load()) return false;
     const int64_t started = readUs ? esp_timer_get_time() : 0;
     const bool complete = static_cast<size_t>(file.read(output, count)) == count;
     if (readUs) *readUs += esp_timer_get_time() - started;
@@ -82,6 +84,7 @@ class Lz4PageInput {
 
   HalFile& file;
   int64_t* readUs;
+  const std::atomic<bool>* cancel;
   size_t unread;
   size_t position = 0;
   size_t available = 0;
@@ -109,8 +112,9 @@ void copyLz4Match(uint8_t* destination, size_t offset, size_t count) {
   }
 }
 
-bool decodeLz4Page(HalFile& file, size_t storedSize, uint8_t* output, size_t bitmapSize, int64_t* readUs) {
-  Lz4PageInput input(file, storedSize, readUs);
+bool decodeLz4Page(HalFile& file, size_t storedSize, uint8_t* output, size_t bitmapSize, int64_t* readUs,
+                   const std::atomic<bool>* cancel) {
+  Lz4PageInput input(file, storedSize, readUs, cancel);
   size_t written = 0;
   while (input.remaining() != 0) {
     uint8_t token;
@@ -507,7 +511,9 @@ int XtcParser::findChapterForPage(uint32_t page, ChapterInfo& chapter) {
 
 bool XtcParser::getPageInfo(uint32_t pageIndex, PageInfo& info) { return readPageTableEntry(pageIndex, info); }
 
-size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize, PageLoadTiming* timing) {
+size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSize, PageLoadTiming* timing,
+                           const std::atomic<bool>* cancelPrefetch) {
+  if (cancelPrefetch && cancelPrefetch->load()) return 0;
   if (timing) *timing = {};
   if (!m_isOpen) {
     m_lastError = XtcError::FILE_NOT_FOUND;
@@ -566,6 +572,7 @@ size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSiz
   }
 
   const bool compressed = pageHeader.compression == PageCompression::Lz4;
+  if (cancelPrefetch && (!compressed || cancelPrefetch->load())) return 0;
   if (pageHeader.compression != PageCompression::None && !compressed) {
     m_lastError = XtcError::DECOMPRESSION_ERROR;
     return 0;
@@ -597,8 +604,8 @@ size_t XtcParser::loadPage(uint32_t pageIndex, uint8_t* buffer, size_t bufferSiz
       return 0;
     }
     const int64_t decodeStarted = timing ? esp_timer_get_time() : 0;
-    const bool decoded =
-        decodeLz4Page(m_file, pageHeader.dataSize, buffer, bitmapSize, timing ? &timing->lz4ReadUs : nullptr);
+    const bool decoded = decodeLz4Page(m_file, pageHeader.dataSize, buffer, bitmapSize,
+                                       timing ? &timing->lz4ReadUs : nullptr, cancelPrefetch);
     if (timing) {
       timing->lz4 = true;
       timing->lz4Us = esp_timer_get_time() - decodeStarted;
